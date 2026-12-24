@@ -1,0 +1,8 @@
+/// Coverage for Blood projects: which functions and branches the tests and programs ran.
+Package {
+    name: "blood_cov"
+    version: "0.1.0"
+    src: "src"
+    entry: "blood_cov.main"
+    deps: [Dep { name: "blood_syntax" }]
+}

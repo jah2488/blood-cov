@@ -1,0 +1,29 @@
+#!/bin/sh
+# Copies Blood's own parser out of a Blood source tree into syntax/, renamed so it can be a package.
+# The name `blood` is reserved, so the compiler cannot be a dependency; its parser can be vendored.
+#
+#   bin/vendor-syntax PATH-TO-BLOOD-SOURCE
+#
+# Use it when moving to a newer Blood. syntax/support.blood is ours and is left alone.
+set -eu
+
+src="${1:?usage: bin/vendor-syntax PATH-TO-BLOOD-SOURCE}"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$root/syntax/vendored"
+
+[ -f "$src/compiler/syntax/parse.blood" ] || { echo "no Blood parser under $src" >&2; exit 1; }
+
+rm -rf "$out"
+mkdir -p "$out"
+
+rename() { sed -E 's/^namespace blood;/namespace blood_syntax;/; s/(^|[^A-Za-z0-9_."\/])blood\./\1blood_syntax./g'; }
+
+cd "$src/compiler/syntax"
+find parse parse.blood parse_foreign.blood surface surface.blood -name '*.blood' ! -name '*_tests.blood' | while read -r file; do
+    mkdir -p "$out/$(dirname "$file")"
+    rename < "$file" > "$out/$file"
+done
+
+cp "$src/LICENSE" "$root/syntax/LICENSE"
+git -C "$src" describe --tags --always > "$root/syntax/VERSION"
+echo "vendored $(cat "$root/syntax/VERSION")"

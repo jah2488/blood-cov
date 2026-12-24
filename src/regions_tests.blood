@@ -1,0 +1,93 @@
+namespace blood_cov
+
+/// `src` marked from id 0, with each mark written `<id>` so expectations stay readable.
+priv fn shown(src: str) -> str fails { blood_syntax.Rejected } {
+    let found = find(src, [], true)?
+    let out = marked(src, found, 0)
+    for i in 0..found.regions.len() { out = out.replace(mark(i), "<$i>") }
+    out
+}
+
+priv fn kinds(src: str) -> Vec<Kind> fails { blood_syntax.Rejected } {
+    [r.kind for r in find(src, [], true)?.regions]
+}
+
+test "a function is marked before its first statement" {
+    assert shown("fn f() -> u64 { 1 }")? == "fn f() -> u64 { let _ = <0>; 1 }"
+    assert shown("fn f() {}")? == "fn f() {let _ = <0>; }"
+    assert shown("fn f() -> u64 {\n    let x: u64 = 1\n    x\n}")? == "fn f() -> u64 {\n    let _ = <0>; let x: u64 = 1\n    x\n}"
+}
+
+test "an if without an else gains one, so the untaken side counts" {
+    assert shown("fn f(a: bool) { if a { g() } }")? == "fn f(a: bool) { let _ = <0>; if a { let _ = <1>; g() } else { let _ = <2> } }"
+    assert kinds("fn f(a: bool) { if a { g() } }")? == [.Function, .Then, .NotTaken]
+}
+
+test "an else-if chain marks each branch once and only its last missing else" {
+    let src = "fn f(a: u64) { if a == 1 { g() } else if a == 2 { h() } }"
+    assert shown(src)? == "fn f(a: u64) { let _ = <0>; if a == 1 { let _ = <1>; g() } else if a == 2 { let _ = <2>; h() } else { let _ = <3> } }"
+}
+
+test "bare arms, fallbacks and closures become blocks" {
+    assert shown("fn f(a: u64) -> u64 { match a { 0 => 1, _ => { 2 } } }")? == "fn f(a: u64) -> u64 { let _ = <0>; match a { 0 => { let _ = <1>; 1 }, _ => { let _ = <2>; 2 } } }"
+    assert shown("fn f() -> u64 { a() ?? b() ?? 0 }")? == "fn f() -> u64 { let _ = <0>; a() ?? { let _ = <1>; b() ?? { let _ = <2>; 0 } } }"
+    assert shown("fn f() { xs.each { x => g(x) } }")? == "fn f() { let _ = <0>; xs.each { x => let _ = <1>; g(x) } }"
+    assert shown("fn f() { xs.each(|x| g(x)) }")? == "fn f() { let _ = <0>; xs.each(|x| { let _ = <1>; g(x) }) }"
+}
+
+test "the right side of && and || is marked in place" {
+    assert shown("fn f() -> bool { a && b || c }")? == "fn f() -> bool { let _ = <0>; a && (<1> != 0 && (b)) || (<2> != 0 && (c)) }"
+}
+
+test "a pattern test on the right of && keeps its names visible" {
+    assert kinds("fn f() { if a && b is .Some(v) { g(v) } }")? == [.Function, .Then, .NotTaken]
+}
+
+test "code after a possible early exit is its own region" {
+    assert kinds("fn f() { g()?\n h() }")? == [.Function, .After]
+    assert kinds("fn f() { let x = g()?\n h(x) }")? == [.Function, .After]
+    assert kinds("fn f() { if a { return }\n h() }")? == [.Function, .Then, .NotTaken, .After]
+    assert kinds("fn f() { let .Some(x) = g() else { return }\n h(x) }")? == [.Function, .LetElse, .After]
+}
+
+test "exits that stay inside their loop, try or closure don't split the block" {
+    assert kinds("fn f() { for x in xs { break }\n h() }")? == [.Function, .Loop]
+    assert kinds("fn f() { try { g()? } catch { E { .. } => () }\n h() }")? == [.Function, .CatchArm]
+    assert kinds("fn f() { xs.each { x => return }\n h() }")? == [.Function, .Closure]
+    assert kinds("fn f() { let _ = try g()?\n h() }")? == [.Function]
+}
+
+test "an assertion pattern has no else to mark" {
+    assert kinds("fn f() { let assert .Some(x) = g()\n h(x) }")? == [.Function]
+}
+
+test "methods are named after their type, and tests are not measured" {
+    let found = find("impl Show for Row { fn show(x: Self) { g() } }\ntest \"t\" { if a { g() } }", [], true)?
+    assert found.regions.len() == 1
+    assert found.regions[0].function == "Row.show"
+}
+
+test "compile-time functions are left alone" {
+    assert kinds("fn derive(t: std.meta.TypeDef) -> u64 { if a { 1 } else { 2 } }")? == []
+}
+
+test "a skipped function keeps its text and is reported, until it is rewritten" {
+    let src = "fn f() { g() }\nfn h() { g() }"
+    let skip: Vec<str> = [as_written("f", "{ g() }")]
+    let found = find(src, skip, true)?
+    assert found.skipped == ["f"]
+    assert marked(src, found, 0) == "fn f() { g() }\nfn h() { let _ = ${mark(0)}; g() }"
+    assert find("fn f() { h() }", skip, true)?.skipped == []
+}
+
+test "marking never moves a line" {
+    let src = "fn f(a: bool) {\n    if a {\n        g()\n    }\n    match a {\n        true => 1\n        false => 2\n    }\n}\n"
+    assert shown(src)?.split("\n").len() == src.split("\n").len()
+}
+
+test "a test that takes a Tape loops over the inputs blood test would try" {
+    let src = "test \"t\" (seed: u64, mut t: std.Tape) { g(mut t) }"
+    let found = find(src, [], false)?
+    assert found.regions.len() == 0
+    assert marked(src, found, 0) == "test \"t\" { for seed: u64 in 0..8 { let t = std.tape.fresh(seed); { g(mut t) } } }"
+}

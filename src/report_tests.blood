@@ -1,0 +1,63 @@
+namespace blood_cov
+
+/// A plan holding one file, whose first region has id `base`.
+priv fn plan_of(text: str, base: u64) -> Plan fails { blood_syntax.Rejected } {
+    let found = find(text, [], true)?
+    Plan {
+        sources: [Source { path: "src/a.blood", text: text.clone(), regions: found.regions, base }],
+        unmeasured: [], marked: Map.new(), tree: Tree {},
+    }
+}
+
+/// Hits where only the regions in `ran` were reached.
+priv fn hits_of(ran: Vec<u64>, base: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0 for _ in 0..base + 32]
+    for i in ran { out[base + i] = 1 }
+    out
+}
+
+test "only the outermost gap is listed" {
+    let plan = plan_of("fn f() {\n    if a {\n        g()\n    }\n}\nfn h() {\n    if a { g() }\n}\n", 256)?
+    // f ran and its `if` was never true; h never ran, so its own branches go without saying.
+    let c = coverage(plan, hits_of([0, 2], 256))
+    assert c.files[0].gaps == [
+        Gap { line: 2, end_line: 4, kind: "if branch", function: "f" },
+        Gap { line: 6, end_line: 8, kind: "function", function: "h" },
+    ]
+    assert c.regions == 6 && c.run == 2 && c.percent == "33.3"
+}
+
+test "percentages round down and an empty project is fully covered" {
+    assert percent(999, 1000) == "99.9"
+    assert percent(9999, 10000) == "99.9"
+    assert percent(3, 3) == "100.0"
+    assert percent(0, 0) == "100.0"
+}
+
+test "the gate compares exact counts, not the rounded percentage" {
+    let c = Coverage { regions: 1000, run: 799, percent: "79.9", files: [], unmeasured: [] }
+    assert passes(c, 79) && !passes(c, 80)
+    assert passes(Coverage { regions: 0, run: 0, percent: "100.0", files: [], unmeasured: [] }, 100)
+}
+
+test "a line belongs to the innermost region that starts its code" {
+    let src = "/// Docs.\n@inline\nfn f(\n    a: bool,\n) -> u64 {\n    match a {\n        true => 1\n        // why\n        false => 2\n    }\n}\n"
+    let plan = plan_of(src, 0)?
+    assert lines(plan.sources[0], hits_of([0, 1], 0)) == [(3, true), (4, true), (5, true), (6, true), (7, true), (9, false)]
+}
+
+test "an untaken if leaves its own line covered" {
+    let plan = plan_of("fn f() {\n    if a {\n        g()\n    }\n}\n", 0)?
+    assert lines(plan.sources[0], hits_of([0, 1], 0)) == [(1, true), (2, true), (3, true)]
+}
+
+test "lcov marks branches in code that never ran as unreached" {
+    let text = lcov(plan_of("fn f() {\n    if a { g() }\n}\n", 0)?, hits_of([], 0), "/p")
+    assert text == "TN:\nSF:/p/src/a.blood\nFN:1,f\nFNDA:0,f\nBRDA:2,1,0,-\nBRDA:2,2,0,-\nFNF:1\nFNH:0\nBRF:2\nBRH:0\nDA:1,0\nDA:2,0\nLF:2\nLH:0\nend_of_record\n"
+}
+
+test "a refused definition is traced to the function around it" {
+    let plan = plan_of("fn f() {\n    g()\n}\nfn h() {\n    g()\n}\n", 0)?
+    assert refused(plan, ["rejected x at src/a.blood:5:3\n --> src/a.blood:5:3"]) == ["src/a.blood ${as_written("h", "{\n    g()\n}")}"]
+    assert refused(plan, ["rejected x at src/b.blood:5:3"]) == []
+}

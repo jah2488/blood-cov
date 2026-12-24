@@ -1,0 +1,29 @@
+/// The few compiler types the vendored parser leans on, cut down to what a parser can produce.
+/// Ours, not vendored: `bin/vendor-syntax` leaves this file alone.
+namespace blood_syntax;
+
+pub trait Ordinal { fn of(value: u64) -> Self from {}; fn index(id: Self) -> u64 }
+
+@inline
+pub fn ordinal_word(value: u64) -> u32 requires value <= std.u32.MAX_U64 { value.to_u32() }
+
+@derive(Eq, Copy)
+pub enum Code { Syntax, OldSyntax, UnclosedDelimiter, UnterminatedString }
+
+@derive(Eq, Copy)
+pub enum Site { Text { lo: u32, hi: u32 }, Whole }
+
+pub enum DiagArg { Word { text: str }, Num { n: u64 } }
+
+pub struct Diag { pub code: Code, pub site: Site, pub args: Vec<DiagArg> }
+
+pub struct Rejected { pub diags: Vec<Diag> }
+
+@derive(Eq, Copy)
+pub enum Binder { View, Mut, Move }
+
+@derive(Eq, Copy)
+pub enum DeferKind { Always, OnFail }
+
+@derive(Eq, Copy)
+pub enum DeclOwnership { Affine, Copy, Linear }

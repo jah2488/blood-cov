@@ -1,0 +1,38 @@
+namespace blood_cov
+
+/// The line Blood 0.0.21 and 0.0.22 compile `std.u64.black_box` of a constant to.
+priv fn black_box(signed: str) -> str { "  %r_1 = call i64 asm sideeffect \"\", \"=r,0,~{memory}\"(i64 $signed)\n" }
+
+/// `MARK + id` as LLVM prints it.
+priv fn as_signed(id: u64) -> str { "-${std.u64.MAX - (MARK + id) + 1}" }
+
+test "a mark becomes a call that carries the same number" {
+    let ll = "define void @f() {\n${black_box(as_signed(7))}  ret void\n}\n"
+    let .Some(out) = count_marks(ll, "/p/hits") else { assert false; return }
+    assert out.starts_with("define void @f() {\n  %r_1 = call i64 @__blood_cov_hit(i64 ${as_signed(7)})\n  ret void\n}\n")
+    assert out.contains("c\"/p/hits\\00\"")
+}
+
+test "the program's own uses of black_box are left alone" {
+    assert count_marks("define void @f() {\n${black_box("-5")}${black_box("%x")}}\n", "/h") is .None
+    let mixed = "${black_box("-5")}${black_box(as_signed(0))}"
+    let .Some(out) = count_marks(mixed, "/h") else { assert false; return }
+    assert out.starts_with("${black_box("-5")}  %r_1 = call i64 @__blood_cov_hit(")
+}
+
+test "ids past the last slot are not marks" {
+    assert count_marks(black_box(as_signed(SLOTS - 1)), "/h") is .Some(_)
+    assert count_marks(black_box(as_signed(SLOTS)), "/h") is .None
+}
+
+test "a module that already declares open or mmap doesn't get a second declaration" {
+    let mark_line = black_box(as_signed(0))
+    let .Some(plain) = count_marks("  call void @open(i32 1)\n$mark_line", "/h") else { assert false; return }
+    assert plain.contains("declare i32 @open(") && plain.contains("declare ptr @mmap(")
+    let .Some(has) = count_marks("declare i32 @open(ptr, i32, ...)\n$mark_line", "/h") else { assert false; return }
+    assert has.split("declare i32 @open(").len() == 2 && has.contains("declare ptr @mmap(")
+}
+
+test "a folder with quotes or accents in its name survives as an LLVM string" {
+    assert ir_string("a\"b\\c\u{e9}") == "a\\22b\\5Cc\\C3\\A9\\00"
+}

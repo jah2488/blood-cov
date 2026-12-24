@@ -1,0 +1,131 @@
+/// Marks: how a region says it ran.
+///
+/// Source gets a call Blood already understands and never folds away, `std.u64.black_box(MARK + id)`.
+/// Blood compiles it to one fixed line of LLVM IR. On the way to clang that line becomes a call that
+/// sets byte `id` of a shared file, so a hit survives a trap, `_exit`, a kill or a fork.
+namespace blood_cov
+
+/// Added to every id so no ordinary constant looks like a mark. Its top bit is set because LLVM IR
+/// prints constants as signed, and `BLACK_BOX` below relies on the minus sign.
+pub const MARK: u64 = 0xB1D0_C0F0_0000_0000
+
+/// The most regions one project can have. The hits file has this many bytes, nearly all of them
+/// holes on disk.
+pub const SLOTS: u64 = 4_194_304
+
+/// `std.u64.black_box` on a marked constant, up to the constant's digits. `bin/check` compiles
+/// a real program to notice a Blood release that prints this differently.
+priv const BLACK_BOX: str = "asm sideeffect \"\", \"=r,0,~{memory}\"(i64 -"
+
+/// The expression that marks region `id`. It evaluates to a nonzero `u64`.
+pub fn mark(id: u64) -> str { "std.u64.black_box(${MARK + id}u64)" }
+
+@overflow(wrap)
+priv fn is_mark(magnitude: u64) -> bool { (0 - magnitude) - MARK < SLOTS }
+
+/// Whether `ll` already declares C function `name`: LLVM refuses a second declaration.
+priv fn declares(ll: str, name: str) -> bool {
+    let call = "@$name("
+    let at: u64 = 0
+    while (try ll.find_from(call, at)).ok() is .Some(found) {
+        let line = found
+        while line > 0 && ll.byte(line - 1) != '\n' { line -= 1 }
+        let head: view str = ll[line..found]
+        if head.starts_with("declare") || head.starts_with("define") { return true }
+        at = found + 1
+    }
+    false
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'A' + (n - 10) } }
+
+/// `path` as the inside of an LLVM `c"..."` string, with its closing NUL.
+priv fn ir_string(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(path)
+    for b in bytes {
+        if b >= ' ' && b < 127 && b != '"' && b != '\\' { out.push_byte(b) } else {
+            out.push_byte('\\')
+            out.push_byte(hex_digit(b >> 4))
+            out.push_byte(hex_digit(b & 15))
+        }
+    }
+    out.push_str("\\00")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The counter every marked module carries. `linkonce_odr` lets the linker keep one copy per
+/// program or library, and libraries loaded later map the same file.
+///
+/// It writes only the first time a region runs, so threads sharing a hot region don't fight over
+/// its cache line. If the file can't be opened the program still runs, counting into memory.
+priv fn counter(ll: str, hits: str) -> str {
+    let path = ir_string(hits)
+    let open = if declares(ll, "open") { "" } else { "declare i32 @open(ptr, i32, ...)\n" }
+    let mmap = if declares(ll, "mmap") { "" } else { "declare ptr @mmap(ptr, i64, i32, i32, i32, i64)\n" }
+    // MARK as LLVM prints it; adding its negation turns a mark back into an id.
+    let bias = std.u64.MAX - MARK + 1
+    """
+
+    @__blood_cov_map = linkonce_odr hidden global ptr null, align 8
+    @__blood_cov_unsaved = linkonce_odr hidden global [$SLOTS x i8] zeroinitializer
+    @__blood_cov_path = linkonce_odr hidden constant [${hits.len() + 1} x i8] c"$path"
+    $open$mmap
+    define linkonce_odr hidden ptr @__blood_cov_open() noinline {
+      %fd = call i32 (ptr, i32, ...) @open(ptr @__blood_cov_path, i32 2)
+      %opened = icmp sge i32 %fd, 0
+      br i1 %opened, label %share, label %done
+    share:
+      %shared = call ptr @mmap(ptr null, i64 $SLOTS, i32 3, i32 1, i32 %fd, i64 0)
+      %failed = icmp eq ptr %shared, inttoptr (i64 -1 to ptr)
+      %usable = select i1 %failed, ptr @__blood_cov_unsaved, ptr %shared
+      br label %done
+    done:
+      %map = phi ptr [ @__blood_cov_unsaved, %0 ], [ %usable, %share ]
+      store atomic ptr %map, ptr @__blood_cov_map release, align 8
+      ret ptr %map
+    }
+
+    define linkonce_odr hidden i64 @__blood_cov_hit(i64 %mark) {
+      %known = load atomic ptr, ptr @__blood_cov_map acquire, align 8
+      %first = icmp eq ptr %known, null
+      br i1 %first, label %open, label %look
+    open:
+      %fresh = call ptr @__blood_cov_open()
+      br label %look
+    look:
+      %map = phi ptr [ %known, %0 ], [ %fresh, %open ]
+      %id = add i64 %mark, $bias
+      %slot = getelementptr i8, ptr %map, i64 %id
+      %old = load atomic i8, ptr %slot monotonic, align 1
+      %new = icmp eq i8 %old, 0
+      br i1 %new, label %set, label %done
+    set:
+      store atomic i8 1, ptr %slot monotonic, align 1
+      br label %done
+    done:
+      ret i64 %mark
+    }
+    """
+}
+
+/// `ll` with every mark counting into the file at `hits`, or `None` when it holds no mark.
+pub fn count_marks(ll: str, hits: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(ll.len() + 4096)
+    let copied: u64 = 0
+    let at: u64 = 0
+    while (try ll.find_from(BLACK_BOX, at)).ok() is .Some(found) {
+        let digits = found + BLACK_BOX.len()
+        at = digits
+        while at < ll.len() && std.text.is_ascii_digit(ll.byte(at)) { at += 1 }
+        if is_mark(std.num.parse_u64(ll[digits..at]) ?? 0) {
+            out.push_str(ll[copied..found])
+            out.push_str("@__blood_cov_hit(i64 -")
+            copied = digits
+        }
+    }
+    if copied == 0 { return .None }
+    out.push_str(ll[copied..])
+    out.push_str(counter(ll, hits))
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}

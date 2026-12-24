@@ -1,0 +1,10 @@
+namespace toy
+
+test "sizes works" { assert size(.Dot) == 1 && size(.Line { length: 4 }) == 4 }
+test "small works" { assert small_or_zero(3) == 3 }
+test "caught works" { assert caught(12) == 2 }
+test "logic works" { assert !both(false, true) && either(false, true) }
+test "evens works" { assert evens([1, 3]) == 0 }
+test "first works" { assert first([5]) == 5 }
+test "doubled works" { assert doubled([1, 2]) == [4] }
+test "tape works" (seed: u64, mut t: std.Tape) { assert from_tape(t.uint_span(0, 999)) }

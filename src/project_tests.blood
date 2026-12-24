@@ -1,0 +1,74 @@
+namespace blood_cov
+
+test "members come from the list, not from comments beside it" {
+    let text = "// members: [\"old\"]\nWorkspace {\n    members: [\n        \"a\", // \"b\"\n        \"games/*\",\n    ],\n    toolchain: \"0.0.22\",\n}\n"
+    assert members(text) == ["a", "games/*"]
+    assert members("Workspace { toolchain: \"0.0.22\" }") == []
+}
+
+test "a member pattern covers one folder level, or all of them with two stars" {
+    assert is_member("", ["."])
+    assert is_member("a", ["./a"])
+    assert !is_member("a/b", ["a"])
+    assert is_member("games/moths", ["games/*"]) && !is_member("games/moths/game", ["games/*"])
+    assert is_member("games/moths/game", ["games/**"]) && !is_member("gamesx", ["games/**"])
+}
+
+/// A two-package workspace in which only `app` is a member.
+priv fn sample(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["app/src", "other/src", ".git"] { std.sys.Fs.make_dir_all(std.path.join(root, d))? }
+    std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace { members: [\"app\"] }")?
+    std.sys.write_text(std.path.join(root, "app/package.blood"), "Package { name: \"app\" }")?
+    std.sys.write_text(std.path.join(root, "app/src/a.blood"), "fn f() -> u64 { 1 }\n")?
+    std.sys.write_text(std.path.join(root, "app/src/a_tests.blood"), "test \"f\" { assert f() == 1 }\n")?
+    std.sys.write_text(std.path.join(root, "app/data.txt"), "data")?
+    std.sys.write_text(std.path.join(root, "other/package.blood"), "Package { name: \"other\" }")?
+    std.sys.write_text(std.path.join(root, "other/src/b.blood"), "fn g() -> u64 { 1 }\n")?
+    std.sys.write_text(std.path.join(root, ".git/config"), "")?
+}
+
+test "the copy holds marked members, untouched everything else, and no dot-folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        sample(root)?
+        let p = Project.find(std.path.join(root, "app/src"))?
+        assert p.root == root
+        let plan = p.plan([])?
+        assert [s.path.clone() for s in plan.sources] == ["app/src/a.blood"]
+        p.sync(plan)?
+        let work = p.work()
+        assert std.sys.Fs.read_text(std.path.join(work, "app/src/a.blood"))? == "fn f() -> u64 { let _ = ${mark(0)}; 1 }\n"
+        assert std.sys.Fs.read_text(std.path.join(work, "other/src/b.blood"))? == "fn g() -> u64 { 1 }\n"
+        assert std.sys.Fs.read_text(std.path.join(work, "app/data.txt"))? == "data"
+        assert !std.sys.Fs.exists(std.path.join(work, ".git"))?
+    }
+}
+
+/// Whether hits recorded before syncing the project as it is now are still there after.
+priv fn hits_survive(p: Project) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
+    p.clear_hits()?
+    p.sync(p.plan([])?)?
+    std.sys.Fs.exists(p.hits())?
+}
+
+test "only a change to Blood source makes old hits stale" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        sample(root)?
+        let p = Project.find(root)?
+        p.sync(p.plan([])?)?
+        assert hits_survive(p)?
+        std.sys.write_text(std.path.join(root, "app/data.txt"), "atad")?
+        assert hits_survive(p)?
+        assert std.sys.Fs.read_text(std.path.join(p.work(), "app/data.txt"))? == "atad"
+        std.sys.write_text(std.path.join(root, "app/src/a.blood"), "fn f() -> u64 { 2 }\n")?
+        assert !hits_survive(p)?
+        std.sys.Fs.remove(std.path.join(root, "other/src/b.blood"))?
+        assert !hits_survive(p)?
+        assert !std.sys.Fs.exists(std.path.join(p.work(), "other/src/b.blood"))?
+    }
+}

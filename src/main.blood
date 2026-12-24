@@ -1,0 +1,216 @@
+namespace blood_cov
+
+/// Show which functions and branches a Blood project's tests and programs ran.
+@derive(cli.Command)
+@cli.Command(name: "blood-cov", version: "0.1.0", after_help: """
+Commands:
+  test [ARGS]    Start again from zero, then run `blood test ARGS`
+  run [ARGS]     Run `blood run ARGS`, adding to what is already covered
+  build [ARGS]   Run `blood build ARGS`; the program adds coverage whenever it runs
+  report         Print what has been covered so far
+""")
+priv struct Options {
+    @cli.Command(value_name: "PERCENT", help: "Exit 1 when less than this share of regions ran")
+    priv fail_under: Option<u64>,
+    @cli.Command(value_name: "FILE", help: "Also write an LCOV tracefile")
+    priv lcov: Option<str>,
+    @cli.Command(help: "Print JSON; Blood's own output goes to stderr")
+    priv json: bool,
+    @cli.Command(value_name: "BIN", help: "The blood to run [default: from PATH, else ~/.blood/bin/blood]")
+    priv blood: Option<str>,
+    @cli.Command(positional: true, value_name: "COMMAND", trailing_var_arg: true, allow_hyphen_values: true, help: "test, run, build or report, then arguments for blood")
+    priv command: Vec<str>,
+}
+
+/// The name Blood runs this program by when it wants a C compiler.
+priv const CC_NAME: str = "blood-cov-cc"
+
+/// Stand in for clang: count the marks in each module on its way through. The original `.ll` is
+/// Blood's, so the changed one goes beside it.
+priv fn compile(cov: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(std.sys.Env.var("BLOOD_COV_CC") ?? "clang"))]
+    try {
+        for a in std.os.args() {
+            let path = a.clone()
+            if a.ends_with(".ll") {
+                if count_marks(std.sys.Fs.read_text(a)?, std.path.join(cov, "hits")) is .Some(counted) {
+                    path = "$a.cov.ll"
+                    std.sys.write_text(path, counted)?
+                }
+            }
+            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(path)))
+        }
+        exit_code(std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), streams(.Inherit))?)
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("blood-cov: $path: $kind"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("blood-cov: expected LLVM IR as text"); 1 },
+    }
+}
+
+priv fn streams(stdout: std.sys.Stream) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Inherit, stdout: stdout.clone(), stderr: .Inherit, own_group: false, reset_sigpipe: false }
+}
+
+priv fn exit_code(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+/// Blood's environment for a marked build. The caches are the copy's own: Blood files objects under
+/// clang's version, which the stand-in repeats, so sharing them would mix marked and plain code.
+priv fn build_env(p: Project) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    let env = std.sys.Env.snapshot().unset("BLOOD_DB").unset("BLOOD_DAEMON").unset("BLOOD_TEST_VM")
+    let cc = std.sys.Env.var_non_empty("BLOOD_CC") ?? "clang"
+    let recipe = std.hash.fnv1a(std.bytes.of_str(counter("", "")))
+    env.set("BLOOD_CC", std.path.join(p.cov, CC_NAME))?
+        .set("BLOOD_COV_CC", cc)?
+        .set("BLOOD_TEST_CC", "clang")?
+        .set("BLOOD_DEV_CC", "clang")?
+        .set("BLOOD_RELEASE_CC", "clang")?
+        .set("BLOOD_DEV_BACKEND", "llvm")?
+        .set("BLOOD_NO_VERDICT_CACHE", "1")?
+        .set("BLOOD_OBJ_CACHE", std.path.join(p.cov, "objects-$recipe"))?
+}
+
+/// `blood build -o app` should leave `app` where it was asked for, not in the copy.
+priv fn absolute_output(cwd: str, args: Vec<str>) -> Vec<str> {
+    [if i > 0 && args[i - 1] == "-o" { std.path.join(cwd, args[i]) } else { args[i].clone() } for i in 0..args.len()]
+}
+
+@derive(std.Json)
+priv struct Verdict { priv ok: bool, priv diagnostics: Vec<str> = [], priv message: str = "" }
+
+/// The measured functions that `diagnostics` point into, as `path` and `as_written`.
+pub fn refused(plan: Plan, diagnostics: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in plan.sources {
+        let starts = line_starts(s.text)
+        for r in s.regions {
+            if r.kind != .Function { continue }
+            let first = line_of(starts, r.lo)
+            let last = line_of(starts, r.hi)
+            for d in diagnostics {
+                for line in first..=last {
+                    if d.contains("at ${s.path}:$line:") {
+                        let name = "${s.path} ${as_written(r.function, s.text[r.lo..r.hi])}"
+                        if !out.contains(name) { out.push(name) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Run `bin` on the copy, from folder `dir` of it.
+priv fn blood(bin: str, p: Project, dir: str, args: Vec<str>, stdout: std.sys.Stream) -> u8
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(bin))]
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.in_dir(dir)
+    cmd.env = .Some(build_env(p)?)
+    exit_code(std.sys.run_raw_inherit(cmd, streams(stdout))?)
+}
+
+/// Mark the project and count from zero if its source changed. Blood has to accept the marked copy;
+/// a function it refuses loses its marks and is reported as not measured.
+priv fn prepare(bin: str, p: Project) -> Plan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Problem }
+{
+    std.sys.Fs.make_dir_all(p.cov)?
+    std.sys.write_text(std.path.join(p.cov, ".gitignore"), "*\n")?
+    relink(std.sys.Process.self_path()?, std.path.join(p.cov, CC_NAME))?
+    let verdict_path = std.path.join(p.cov, "check.json")
+    let skip = p.read_skipped()?
+    loop {
+        let plan = p.plan(skip)?
+        // Hits exist only for a copy that passed its check, so losing them is also what asks for one.
+        p.sync(plan)?
+        if std.sys.Fs.exists(p.hits())? { return plan }
+        let _ = blood(bin, p, p.work(), ["--json", "--all-errors", "check"], .File { path: verdict_path.clone() })?
+        let said = std.sys.Fs.read_text(verdict_path)?
+        let verdict = std.json.decode<Verdict>(said) ?? fail Problem { message: "blood check gave no verdict: $said" }
+        if verdict.ok { p.clear_hits()?; return plan }
+        let more = [r.clone() for r in refused(plan, verdict.diagnostics) if !skip.contains(r)]
+        if more.len() == 0 { fail Problem { message: "${std.text.join(verdict.diagnostics, "\n")}${verdict.message}" } }
+        for m in more { skip.push(m.clone()) }
+        p.write_skipped(skip)?
+    }
+}
+
+/// Coverage already recorded, provided the source it describes hasn't changed.
+priv fn recorded(p: Project) -> Plan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
+    if !std.sys.Fs.exists(p.hits())? { fail Problem { message: "nothing recorded yet; run `blood-cov test`" } }
+    let plan = p.plan(p.read_skipped()?)?
+    p.sync(plan)?
+    if !std.sys.Fs.exists(p.hits())? {
+        fail Problem { message: "the source changed since the last run, so its coverage no longer applies; run `blood-cov test`" }
+    }
+    plan
+}
+
+priv fn print(p: Project, plan: Plan, opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let hits = std.sys.Fs.read(p.hits())?
+    let c = coverage(plan, hits)
+    let text = if opts.json { "${std.json.encode(c)}\n" } else { render(c) }
+    std.sys.Stdio.write_out(text)?
+    if opts.lcov is .Some(path) { std.sys.write_text(path, lcov(plan, hits, p.root))? }
+    if c.run == 0 && c.regions > 0 {
+        std.sys.Stdio.eprintln("blood-cov: nothing was counted. If code did run, this Blood version may need a newer blood-cov.")
+    }
+    let at_least = opts.fail_under ?? 0
+    if passes(c, at_least) { return 0 }
+    std.sys.Stdio.eprintln("blood-cov: ${c.percent}% is under the required $at_least%")
+    1
+}
+
+/// Blood's installer leaves the last step, adding its folder to PATH, to the person.
+priv fn installed_blood() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which("blood", .BinaryOnly) ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".blood/bin/blood")
+}
+
+priv fn run(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let verb = if opts.command.len() > 0 { opts.command[0].clone() } else { "" }
+    try {
+        let cwd = std.path.resolve(".")?
+        let p = Project.find(cwd)?
+        if verb == "report" {
+            if opts.command.len() > 1 { fail Problem { message: "report takes no arguments, and options go before it: blood-cov --json report" } }
+            return print(p, recorded(p)?, opts)?
+        }
+        if verb != "test" && verb != "run" && verb != "build" {
+            fail Problem { message: "expected test, run, build or report (see blood-cov --help)" }
+        }
+        if verb == "build" && (opts.fail_under is .Some(_) || opts.lcov is .Some(_)) {
+            fail Problem { message: "build runs nothing to report on; use --fail-under and --lcov with `blood-cov report`" }
+        }
+        let bin = if opts.blood is .Some(b) { b.clone() } else { installed_blood() }
+        let plan = prepare(bin, p)?
+        if verb == "test" { p.clear_hits()? }
+        let dir = std.path.join(p.work(), std.path.relative(p.root, cwd))
+        let stdout: std.sys.Stream = if opts.json { .File { path: "/dev/stderr", append: true } } else { .Inherit }
+        let code = blood(bin, p, dir, absolute_output(cwd, opts.command), stdout)?
+        if verb == "build" { return code }
+        let verdict = print(p, plan, opts)?
+        if code != 0 { code } else { verdict }
+    } catch {
+        Problem { message } => { std.sys.Stdio.eprintln("blood-cov: $message"); 2 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("blood-cov: $path: $kind"); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("blood-cov: a source file or variable isn't UTF-8"); 2 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let name = (std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? ""
+        if name.ends_with("/$CC_NAME") { return compile(std.path.parent(name) ?? ".") }
+        cli.run_as<Options>("blood-cov", "", |opts: Options| -> u8 { run(opts) })
+    }
+}

@@ -1,0 +1,225 @@
+/// The marked copy of a project, kept in `.blood-cov/`. It can't go inside `.blood/`:
+/// Blood takes the first `.blood` in a path as the project's store and refuses one nested in another.
+///
+///     work/          the copy that Blood builds, with marks in its source
+///     hits           one byte per region; there only while it matches `work/`
+///     skipped        functions Blood refused with marks in them
+///     blood-cov-cc   this program, under the name Blood runs as its C compiler
+///     objects-*/     what Blood compiled
+namespace blood_cov
+
+pub struct Problem { pub message: str }
+
+/// Each file's ids start at a multiple of this, so a file can gain regions without renumbering the
+/// files after it, which would recompile them.
+priv const BLOCK: u64 = 256
+
+pub struct Project { pub root: str, pub cov: str }
+
+pub fn Project.work(p: Project) -> str { std.path.join(p.cov, "work") }
+pub fn Project.hits(p: Project) -> str { std.path.join(p.cov, "hits") }
+priv fn skipped_path(p: Project) -> str { std.path.join(p.cov, "skipped") }
+
+/// The enclosing workspace, or the enclosing package when there is none, as `blood` finds it.
+pub fn Project.find(start: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let dir = start.clone()
+    let package: Option<str> = .None
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? { package = .Some(dir); break }
+        if package is .None && std.sys.Fs.exists(std.path.join(dir, "package.blood"))? { package = .Some(dir.clone()) }
+        dir = std.path.parent(dir) ?? break
+    }
+    let root = package ?? fail Problem { message: "no Blood package or workspace here or above" }
+    Project { cov: std.path.join(root, ".blood-cov"), root }
+}
+
+/// A source file that is measured, and the id of its first region.
+pub struct Source { pub path: str, pub text: str, pub regions: Vec<Region>, pub base: u64 }
+
+pub struct Plan {
+    pub sources: Vec<Source>,
+    /// What isn't measured, and why, ready to print.
+    pub unmeasured: Vec<str>,
+    /// Every Blood file whose text differs from the original.
+    priv marked: Map<str, str>,
+    priv tree: Tree,
+}
+
+/// What a folder holds, as paths relative to it.
+priv struct Tree { priv files: Vec<str> = [], priv links: Vec<str> = [], priv dirs: Vec<str> = [] }
+
+/// Dot-folders are left behind: Blood doesn't read them either, and `.git` and `.blood` are large.
+priv fn scan(root: str, dir: str, mut tree: Tree) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(std.path.join(root, dir))?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = if dir == "" { e.name.clone() } else { "$dir/${e.name}" }
+        match e.kind {
+            .Dir => if !e.name.starts_with(".") {
+                scan(root, path, mut tree)?
+                tree.dirs.push(path)
+            },
+            .File => tree.files.push(path),
+            .Symlink => tree.links.push(path),
+            .Other => (),
+        }
+    }
+}
+
+/// `members` in a workspace file, with comments dropped so an example in one isn't a member.
+pub fn members(workspace: str) -> Vec<str> {
+    let code = std.text.join([line.split("//")[0].clone() for line in workspace.lines()], "\n")
+    let start = code.find("members") ?? return []
+    let open = code.find_from("[", start) ?? return []
+    let close = code.find_from("]", open) ?? return []
+    let list = code[open..close].clone()
+    let quoted = list.split("\"")
+    [quoted[i].clone() for i in 0..quoted.len() if i % 2 == 1]
+}
+
+/// Whether folder `dir` is one of `members`, which may end in `/*` or `/**`.
+pub fn is_member(dir: str, members: Vec<str>) -> bool {
+    for raw in members {
+        let m = std.path.normalize(raw)
+        if m == dir || (m == "." && dir == "") { return true }
+        if m.ends_with("/**") && dir.starts_with(m[0..m.len() - 2]) { return true }
+        if m.ends_with("/*") {
+            let base: view str = m[0..m.len() - 1]
+            if dir.starts_with(base) && !dir[base.len()..].contains("/") { return true }
+        }
+    }
+    false
+}
+
+/// The nearest folder at or above `path` that holds a package.
+priv fn package_of(path: str, packages: Set<str>) -> Option<str> {
+    let dir = path.clone()
+    loop {
+        dir = std.path.parent(dir) ?? return .None
+        if dir == "." { dir = "" }
+        if packages.contains(dir) { return .Some(dir) }
+        if dir == "" { return .None }
+    }
+}
+
+priv fn folder(path: str) -> str {
+    let dir = std.path.parent(path) ?? ""
+    if dir == "." { "" } else { dir }
+}
+
+/// Read the project and decide every mark. `skip` lists functions to leave alone, as `refused` names them.
+pub fn Project.plan(p: Project, skip: Vec<str>) -> Plan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
+    let plan = Plan { sources: [], unmeasured: [], marked: Map.new(), tree: Tree {} }
+    scan(p.root, "", mut plan.tree)?
+    let packages: Set<str> = Set.new()
+    for f in plan.tree.files { if f == "package.blood" || f.ends_with("/package.blood") { packages.insert(folder(f)) } }
+    let workspace = std.path.join(p.root, "workspace.blood")
+    let listed: Vec<str> = if std.sys.Fs.exists(workspace)? { members(std.sys.Fs.read_text(workspace)?) } else { ["."] }
+    let next: u64 = 0
+    for path in plan.tree.files {
+        let name = std.path.file_name(path) ?? path.clone()
+        if !name.ends_with(".blood") || name == "package.blood" || name == "workspace.blood" { continue }
+        let .Some(package) = package_of(path, packages) else { continue }
+        if !is_member(package, listed) { continue }
+        let text = std.sys.Fs.read_text(std.path.join(p.root, path))?
+        let mine: Vec<str> = [s[path.len() + 1..].clone() for s in skip if s.starts_with("$path ")]
+        let measured = !is_test_file(path)
+        let found = try { find(text, mine, measured)? } catch {
+            blood_syntax.Rejected { .. } => {
+                plan.unmeasured.push("$path: blood-cov can't parse this file")
+                continue
+            },
+        }
+        for f in found.skipped { plan.unmeasured.push("$path: $f doesn't compile with marks in it") }
+        let copy = marked(text, found, next)
+        if copy != text { plan.marked.insert(path.clone(), copy) }
+        if !measured { continue }
+        let count = found.regions.len()
+        plan.sources.push(Source { path: path.clone(), text, regions: found.regions, base: next })
+        next = (next + count + BLOCK - 1) / BLOCK * BLOCK
+        if next > SLOTS { fail Problem { message: "this project has more than $SLOTS regions" } }
+    }
+    plan
+}
+
+priv fn says(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? == text } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(a)?.len == std.sys.Fs.stat(b)?.len && std.sys.Fs.read(a)? == std.sys.Fs.read(b)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Make `at` a link to `target`, whatever it was before. `exists` would follow an old link and miss
+/// one whose target is gone.
+pub fn relink(target: str, at: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.lstat(at)) is .Ok(_) { std.sys.Fs.remove(at)? }
+    std.sys.Fs.symlink(target, at)?
+}
+
+/// Point a copied link at what the original pointed at, inside the copy if that was in the project.
+priv fn link_target(root: str, path: str, target: str) -> str {
+    if std.path.is_abs(target) { return target.clone() }
+    let full = std.path.normalize(std.path.join(std.path.join(root, folder(path)), target))
+    if full.starts_with("$root/") { target.clone() } else { full }
+}
+
+/// Bring the copy up to date, writing only what differs. A change to a Blood file makes the hits
+/// wrong, so they go first: stopping halfway must not leave old hits beside new source.
+pub fn Project.sync(p: Project, plan: Plan) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let work = p.work()
+    std.sys.Fs.make_dir_all(work)?
+    for d in plan.tree.dirs { std.sys.Fs.make_dir_all(std.path.join(work, d))? }
+    let keep: Set<str> = Set.new()
+    for f in plan.tree.files {
+        keep.insert(f.clone())
+        let original = std.path.join(p.root, f)
+        let to = std.path.join(work, f)
+        let copy = plan.marked.get_view(f)
+        if (if copy is .Some(text) { says(to, text) } else { same_file(original, to) }) { continue }
+        if f.ends_with(".blood") { p.drop_hits()? }
+        if copy is .Some(text) { std.sys.write_text(to, text)? } else { let _ = std.sys.Fs.copy_file(original, to)? }
+    }
+    for l in plan.tree.links {
+        keep.insert(l.clone())
+        let to = std.path.join(work, l)
+        let target = link_target(p.root, l, std.sys.Fs.read_link(std.path.join(p.root, l))?)
+        let same = try { std.sys.Fs.read_link(to)? == target } catch { std.sys.IoError { .. } => false }
+        if !same {
+            relink(target, to)?
+        }
+    }
+    let there = Tree {}
+    scan(work, "", mut there)?
+    for f in there.files {
+        if keep.contains(f) { continue }
+        if f.ends_with(".blood") { p.drop_hits()? }
+        std.sys.Fs.remove(std.path.join(work, f))?
+    }
+    for l in there.links { if !keep.contains(l) { std.sys.Fs.remove(std.path.join(work, l))? } }
+}
+
+/// Start counting from nothing. A new file, not a truncated one: a program still running from an
+/// earlier build has the old one mapped, and shrinking that would crash it.
+pub fn Project.clear_hits(p: Project) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "${p.hits()}.new"
+    std.sys.write_text(fresh, "")?
+    let fd = std.sys.Fs.open(fresh, .ReadWrite)?
+    let sized = try std.sys.Fs.truncate(fd, SLOTS)
+    std.sys.Fs.close(move fd)?
+    sized?
+    std.sys.Fs.rename(fresh, p.hits())?
+}
+
+pub fn Project.read_skipped(p: Project) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(skipped_path(p))? { return [] }
+    [l.clone() for l in std.sys.Fs.read_text(skipped_path(p))?.lines() if l != ""]
+}
+
+pub fn Project.write_skipped(p: Project, skip: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(skipped_path(p), std.text.join(skip, "\n"))?
+}
+
+priv fn Project.drop_hits(p: Project) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(p.hits())? { std.sys.Fs.remove(p.hits())? }
+}

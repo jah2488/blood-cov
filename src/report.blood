@@ -1,0 +1,181 @@
+/// Turns hits into a terminal report, JSON and LCOV. Everything here is pure.
+namespace blood_cov
+
+@derive(Eq, std.Json, Show)
+pub struct Gap {
+    pub line: u64,
+    pub end_line: u64,
+    pub kind: str,
+    pub function: str,
+}
+
+@derive(std.Json)
+pub struct FileCoverage {
+    pub path: str,
+    pub regions: u64,
+    pub run: u64,
+    /// The outermost regions that never ran. What is inside one of these is not listed again.
+    pub gaps: Vec<Gap>,
+}
+
+@derive(std.Json)
+pub struct Coverage {
+    pub regions: u64,
+    pub run: u64,
+    pub percent: str,
+    pub files: Vec<FileCoverage>,
+    pub unmeasured: Vec<str>,
+}
+
+/// Where each line starts. A region's line is the number of starts at or before it.
+priv fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == '\n' { out.push(i + 1) } }
+    out
+}
+
+priv fn line_of(starts: Vec<u64>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn ran(s: Source, hits: Vec<u8>, i: u64) -> bool { (hits.get_cloned(s.base + i) ?? 0) != 0 }
+
+/// One decimal, rounded down, so 100.0 always means everything ran.
+pub fn percent(run: u64, of: u64) -> str {
+    if of == 0 { return "100.0" }
+    let tenths = run * 1000 / of
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn passes(c: Coverage, at_least: u64) -> bool { c.run * 100 >= at_least * c.regions }
+
+priv fn file_coverage(s: Source, hits: Vec<u8>) -> FileCoverage {
+    let starts = line_starts(s.text)
+    let out = FileCoverage { path: s.path.clone(), regions: s.regions.len(), run: 0, gaps: [] }
+    for i in 0..s.regions.len() {
+        if ran(s, hits, i) { out.run += 1; continue }
+        let r = s.regions[i]
+        if r.parent is .Some(p) && !ran(s, hits, p) { continue }
+        out.gaps.push(Gap {
+            line: line_of(starts, r.lo),
+            end_line: line_of(starts, if r.hi > r.lo { r.hi - 1 } else { r.lo }),
+            kind: r.kind.label(),
+            function: r.function.clone(),
+        })
+    }
+    out.gaps.sort_by { a, b => a.line.cmp(b.line) }
+    out
+}
+
+pub fn coverage(plan: Plan, hits: Vec<u8>) -> Coverage {
+    let files: Vec<FileCoverage> = [file_coverage(s, hits) for s in plan.sources if s.regions.len() > 0]
+    let regions: u64 = 0
+    let run: u64 = 0
+    for f in files { regions += f.regions; run += f.run }
+    Coverage { regions, run, percent: percent(run, regions), files, unmeasured: plan.unmeasured.clone() }
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+pub fn render(c: Coverage) -> str {
+    let out = ""
+    for f in c.files {
+        out.push("${pad_left(percent(f.run, f.regions), 5)}%  ${f.path}  (${f.run}/${f.regions})\n")
+        for g in f.gaps {
+            let place = if g.end_line > g.line { "${g.line}-${g.end_line}" } else { "${g.line}" }
+            let what = if g.kind == "function" { "never ran" } else { g.kind }
+            out.push("        ${f.path}:$place  ${g.function}: $what\n")
+        }
+    }
+    if c.unmeasured.len() > 0 {
+        out.push("\nNot measured:\n")
+        for u in c.unmeasured { out.push("        $u\n") }
+    }
+    out.push("\n${c.percent}% of regions ran (${c.run} of ${c.regions})\n")
+    out
+}
+
+/// Whether each measured line ran. A line belongs to the innermost region its first character is
+/// in; lines that hold only a comment or closing punctuation, or lie outside functions, have none.
+pub fn lines(s: Source, hits: Vec<u8>) -> Vec<(u64, bool)> {
+    let starts = line_starts(s.text)
+    // Regions are listed parents first, so the last one written to a line is the innermost.
+    let owner: Vec<Option<u64>> = [.None for _ in starts]
+    for i in 0..s.regions.len() {
+        let r = s.regions[i]
+        // An untaken `if` has no code of its own.
+        if r.kind == .NotTaken { continue }
+        for n in line_of(starts, r.head) - 1..starts.len() {
+            if starts[n] >= r.hi { break }
+            if first_code(s.text, starts[n]) is .Some(at) && at >= r.head && at < r.hi { owner[n] = .Some(i) }
+        }
+    }
+    [(n + 1, ran(s, hits, owner[n] ?? 0)) for n in 0..owner.len() if owner[n] is .Some(_)]
+}
+
+/// The first character of code on the line starting at `from`.
+priv fn first_code(text: str, from: u64) -> Option<u64> {
+    let at = from
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '\n' { return .None }
+        if c == '/' && at + 1 < text.len() && text.byte(at + 1) == '/' { return .None }
+        if !(c == ' ' || c == '\t' || c == '\r' || c == '}' || c == ')' || c == ']' || c == ',' || c == ';') { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The LCOV tracefile, with absolute paths so any viewer finds the source. Hits are 1 or 0: marks
+/// record that a region ran, not how often.
+pub fn lcov(plan: Plan, hits: Vec<u8>, root: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for s in plan.sources {
+        if s.regions.len() == 0 { continue }
+        let starts = line_starts(s.text)
+        out.push_str("TN:\nSF:${std.path.join(root, s.path)}\n")
+        let functions: u64 = 0
+        let functions_run: u64 = 0
+        let branches: u64 = 0
+        let branches_run: u64 = 0
+        for i in 0..s.regions.len() {
+            let r = s.regions[i]
+            let line = line_of(starts, r.lo)
+            let hit = ran(s, hits, i)
+            let count: u64 = if hit { 1 } else { 0 }
+            if r.kind == .Function {
+                out.push_str("FN:$line,${r.function}\nFNDA:$count,${r.function}\n")
+                functions += 1
+                functions_run += count
+            } else {
+                // `-` is LCOV's way to say the code around the branch never ran either.
+                let reached = if r.parent is .Some(p) { ran(s, hits, p) } else { true }
+                let taken = if reached { "$count" } else { "-" }
+                out.push_str("BRDA:$line,$i,0,$taken\n")
+                branches += 1
+                branches_run += count
+            }
+        }
+        out.push_str("FNF:$functions\nFNH:$functions_run\nBRF:$branches\nBRH:$branches_run\n")
+        let measured = lines(s, hits)
+        let lines_run: u64 = 0
+        for (line, hit) in measured {
+            let count: u64 = if hit { 1 } else { 0 }
+            lines_run += count
+            out.push_str("DA:$line,$count\n")
+        }
+        out.push_str("LF:${measured.len()}\nLH:$lines_run\nend_of_record\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

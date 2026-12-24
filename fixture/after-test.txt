@@ -1,0 +1,12 @@
+ 66.6%  src/toy.blood  (22/33)
+        src/toy.blood:11  size: match arm
+        src/toy.blood:20  small_or_zero: ?? fallback
+        src/toy.blood:26  both: right side of &&
+        src/toy.blood:33  evens: if branch
+        src/toy.blood:39  first: let else
+        src/toy.blood:45  from_tape: else branch
+        src/toy.blood:47-50  never_called: never ran
+        src/toy.blood:52  only_main: never ran
+        src/toy.blood:54-56  main: never ran
+
+66.6% of regions ran (22 of 33)

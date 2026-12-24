@@ -1,0 +1,4 @@
+/// Blood's own parser, copied from the compiler by `bin/vendor-syntax`. See VERSION and LICENSE.
+Package {
+    name: "blood_syntax"
+}

@@ -1,0 +1,455 @@
+/// Finds the regions of a source file, and where to write each one's mark.
+///
+/// Nothing written here adds a line, so every line number Blood reports for the marked copy is
+/// also right for the original.
+namespace blood_cov
+
+/// What has to happen for a region to have run.
+@derive(Eq, Copy, Show)
+pub enum Kind {
+    Function,
+    Then,
+    Else,
+    /// An `if` with no `else`, whose condition was false.
+    NotTaken,
+    Arm,
+    CatchArm,
+    Loop,
+    LoopElse,
+    Closure,
+    Fallback,
+    AndRight,
+    OrRight,
+    LetElse,
+    /// The statements after one that can leave the block early.
+    After,
+}
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Function => "function",
+        .Then => "if branch",
+        .Else => "else branch",
+        .NotTaken => "if never false",
+        .Arm => "match arm",
+        .CatchArm => "catch arm",
+        .Loop => "loop body",
+        .LoopElse => "loop else",
+        .Closure => "closure",
+        .Fallback => "?? fallback",
+        .AndRight => "right side of &&",
+        .OrRight => "right side of ||",
+        .LetElse => "let else",
+        .After => "code after an early exit",
+    }
+}
+
+/// Bytes `lo..hi` of the source, inside the region at `parent`.
+pub struct Region {
+    pub kind: Kind,
+    /// Where it begins for a reader: the line that names a function, the pattern of an arm.
+    pub head: u64,
+    pub lo: u64,
+    pub hi: u64,
+    pub function: str,
+    pub parent: Option<u64>,
+}
+
+priv enum Text {
+    /// A mark as a statement of its own, before the statement here.
+    Statement { id: u64 },
+    /// A bare expression becomes a block that marks, then evaluates it.
+    OpenBlock { id: u64 },
+    CloseBlock,
+    /// The right side of `&&` or `||`: a mark is never zero, so the value is unchanged.
+    OpenRight { id: u64 },
+    CloseRight,
+    MissingElse { id: u64 },
+    Plain { text: str },
+}
+
+/// Replace bytes `lo..hi` with `text`.
+priv struct Edit { priv lo: u64, priv hi: u64, priv text: Text }
+
+pub struct Found {
+    pub regions: Vec<Region>,
+    /// Functions given no marks because the caller asked for that.
+    pub skipped: Vec<str>,
+    priv edits: Vec<Edit>,
+}
+
+priv struct Walk { priv found: Found, priv function: str }
+
+priv fn insert(mut w: Walk, at: u64, move text: Text) { w.found.edits.push(Edit { lo: at, hi: at, text }) }
+
+priv fn add_region(mut w: Walk, kind: Kind, lo: u64, hi: u64, parent: Option<u64>) -> u64 {
+    w.found.regions.push(Region { kind, head: lo, lo, hi, function: w.function.clone(), parent })
+    w.found.regions.len() - 1
+}
+
+priv fn span(tree: blood_syntax.Surface, id: blood_syntax.SurfaceExprId) -> (u64, u64) {
+    let at = tree.exprs[id.index()].span
+    (at.lo.to_u64(), at.hi.to_u64())
+}
+
+/// The expressions directly inside `kind`, in source order. Format strings are left out because
+/// text can't be inserted in a string literal, and quotes because they build code, not run it.
+priv fn children(kind: blood_syntax.SurfaceExprKind) -> Vec<blood_syntax.SurfaceExprId> {
+    match kind {
+        .Lit { .. } | .Format { .. } | .TaggedFormat { .. } | .Path { .. } | .Pinned { .. } | .Hole { .. }
+        | .Quote { .. } | .Splice { .. } | .SpliceList { .. } | .QuoteRecord { .. } | .SpliceField { .. }
+        | .ImplicitVariant { .. } | .QuoteMatch { .. } => [],
+        .Unary { operand, .. } | .TryResult { operand } | .Propagate { operand } => [operand],
+        .Binary { lhs, rhs, .. } => [lhs, rhs],
+        .Field { base, .. } | .Applied { base, .. } => [base],
+        .Call { callee, args, .. } => with_args(callee, args),
+        .DotCall { recv, args, .. } => with_args(recv, args),
+        .Index { base, index } => [base, index],
+        .ByteSlice { base, lo, hi } => {
+            let out = [base]
+            push_some(mut out, lo)
+            push_some(mut out, hi)
+            out
+        },
+        .Is { value, .. } | .Fail { value } | .Move { value } | .Repeat { value, .. } => [value],
+        .Closure { body, .. } | .Scope { body, .. } | .Fork { body } => [body],
+        .Provide { items, body } => {
+            let out: Vec<blood_syntax.SurfaceExprId> = [i.value for i in items]
+            out.push(body)
+            out
+        },
+        .Return { value } | .Break { value } => {
+            let out: Vec<blood_syntax.SurfaceExprId> = []
+            push_some(mut out, value)
+            out
+        },
+        .LetPat { value, otherwise, body, .. } => {
+            let out = [value]
+            push_some(mut out, otherwise)
+            out.push(body)
+            out
+        },
+        .Construct { fields, update, .. } => {
+            let out: Vec<blood_syntax.SurfaceExprId> = [f.value for f in fields]
+            push_some(mut out, update)
+            out
+        },
+        .Default { operand, fallback } => [operand, fallback],
+        .Assign { place, value } => [place, value],
+        .List { items } | .Tuple { items } => items.clone(),
+        .Comprehension { item, source, end, filter, .. } => {
+            let out = [source]
+            push_some(mut out, end)
+            push_some(mut out, filter)
+            out.push(item)
+            out
+        },
+        .Let { value, body, .. } => [value, body],
+        .Block { stmts, tail } => {
+            let out = stmts.clone()
+            push_some(mut out, tail)
+            out
+        },
+        .If { cond, then_branch, else_branch } => {
+            let out = [cond, then_branch]
+            push_some(mut out, else_branch)
+            out
+        },
+        .Match { scrutinee, arms } | .Try { body: scrutinee, arms, .. } => {
+            let out = [scrutinee]
+            for a in arms {
+                push_some(mut out, a.guard)
+                out.push(a.body)
+            }
+            out
+        },
+        .For { start, end, body, otherwise, .. } => {
+            let out = [start]
+            push_some(mut out, end)
+            out.push(body)
+            push_some(mut out, otherwise)
+            out
+        },
+        .TailLoop { init, body } => {
+            let out: Vec<blood_syntax.SurfaceExprId> = [i.value for i in init]
+            out.push(body)
+            out
+        },
+        .While { cond, body } => [cond, body],
+        .Recur { args } => args.clone(),
+        .Assert { cond } => [cond],
+        .Defer { action, body } | .Errdefer { action, body } => [action, body],
+        .All { arms } | .Race { arms, .. } => arms.clone(),
+        .WithTimeout { duration, body } => [duration, body],
+    }
+}
+
+priv fn push_some(mut out: Vec<blood_syntax.SurfaceExprId>, id: Option<blood_syntax.SurfaceExprId>) {
+    if id is .Some(e) { out.push(e) }
+}
+
+priv fn with_args(first: blood_syntax.SurfaceExprId, args: Vec<blood_syntax.SurfaceArg>) -> Vec<blood_syntax.SurfaceExprId> {
+    let out = [first]
+    for a in args { out.push(a.value) }
+    out
+}
+
+/// Whether evaluating `id` can leave the block it is a statement of. `in_loop` is set inside a loop
+/// that starts within the statement, which is as far as `break` and `continue` reach; `caught`
+/// inside a `try` that handles every failure.
+priv fn exits(tree: blood_syntax.Surface, id: blood_syntax.SurfaceExprId, in_loop: bool, caught: bool) -> bool {
+    let kind = tree.exprs[id.index()].kind
+    match kind {
+        .Return { .. } => true,
+        .Break { .. } | .Recur { .. } if !in_loop => true,
+        .Fail { .. } | .Propagate { .. } if !caught => true,
+        .Closure { .. } => false,
+        .TryResult { operand } => exits(tree, operand, in_loop, true),
+        .Try { body, arms, pass_on } => {
+            if exits(tree, body, in_loop, caught || !pass_on) { return true }
+            for a in arms { if exits(tree, a.body, in_loop, caught) { return true } }
+            false
+        },
+        .For { .. } | .While { .. } | .TailLoop { .. } => any_exits(tree, kind, true, caught),
+        _ => any_exits(tree, kind, in_loop, caught),
+    }
+}
+
+priv fn any_exits(tree: blood_syntax.Surface, kind: blood_syntax.SurfaceExprKind, in_loop: bool, caught: bool) -> bool {
+    for c in children(kind) { if exits(tree, c, in_loop, caught) { return true } }
+    false
+}
+
+/// Whether `id` tests a pattern, whose names have to stay visible outside any wrapping.
+priv fn binds(tree: blood_syntax.Surface, id: blood_syntax.SurfaceExprId) -> bool {
+    match tree.exprs[id.index()].kind {
+        .Is { .. } => true,
+        .Binary { lhs, rhs, .. } => binds(tree, lhs) || binds(tree, rhs),
+        _ => false,
+    }
+}
+
+/// `id` runs only on some path: give it a region, mark it, and look inside.
+priv fn branch(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kind, id: blood_syntax.SurfaceExprId, parent: Option<u64>) {
+    branch_from(tree, src, mut w, kind, span(tree, id).0, id, parent)
+}
+
+priv fn branch_from(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kind, head: u64, id: blood_syntax.SurfaceExprId, parent: Option<u64>) {
+    let (lo, hi) = span(tree, id)
+    let r = add_region(mut w, kind, lo, hi, parent)
+    w.found.regions[r].head = head
+    if tree.exprs[id.index()].kind is .Block { stmts, tail } && src.byte(lo) == '{' {
+        let first = if stmts.len() > 0 { stmts[0] } else { tail ?? id }
+        insert(mut w, span(tree, first).0, .Statement { id: r })
+        visit(tree, src, mut w, id, r)
+    } else {
+        insert(mut w, lo, .OpenBlock { id: r })
+        visit(tree, src, mut w, id, r)
+        insert(mut w, hi, .CloseBlock)
+    }
+}
+
+/// `rest` follows `before` in the same block. If `before` can leave early, reaching `rest` is a
+/// fact of its own.
+priv fn follow(tree: blood_syntax.Surface, mut w: Walk, before: blood_syntax.SurfaceExprId, rest: blood_syntax.SurfaceExprId, end: u64, parent: u64) -> u64 {
+    let lo = span(tree, rest).0
+    if lo >= end || !exits(tree, before, false, false) { return parent }
+    let r = add_region(mut w, .After, lo, end, .Some(parent))
+    insert(mut w, lo, .Statement { id: r })
+    r
+}
+
+priv fn visit(tree: blood_syntax.Surface, src: str, mut w: Walk, id: blood_syntax.SurfaceExprId, parent: u64) {
+    let kind = tree.exprs[id.index()].kind
+    let inside: Option<u64> = .Some(parent)
+    match kind {
+        .Block { .. } => {
+            let end = span(tree, id).1
+            if src.byte(end - 1) == '}' && src.byte(span(tree, id).0) == '{' { end -= 1 }
+            let at = parent
+            let before: Option<blood_syntax.SurfaceExprId> = .None
+            for s in children(kind) {
+                if before is .Some(b) { at = follow(tree, mut w, b, s, end, at) }
+                visit(tree, src, mut w, s, at)
+                before = .Some(s)
+            }
+        },
+        .Let { value, body, .. } | .Defer { action: value, body } | .Errdefer { action: value, body } => {
+            visit(tree, src, mut w, value, parent)
+            let at = follow(tree, mut w, value, body, span(tree, id).1, parent)
+            visit(tree, src, mut w, body, at)
+        },
+        .LetPat { value, otherwise, body, .. } => {
+            visit(tree, src, mut w, value, parent)
+            let at = parent
+            let leaves = false
+            if otherwise is .Some(o) {
+                // `let assert` parses as an `else` that isn't in the source.
+                if tree.exprs[o.index()].kind is .Block {
+                    branch(tree, src, mut w, .LetElse, o, inside)
+                    leaves = exits(tree, o, false, false)
+                }
+                if leaves { at = follow(tree, mut w, o, body, span(tree, id).1, parent) }
+            }
+            if !leaves { at = follow(tree, mut w, value, body, span(tree, id).1, parent) }
+            visit(tree, src, mut w, body, at)
+        },
+        .If { cond, then_branch, else_branch } => {
+            visit(tree, src, mut w, cond, parent)
+            branch(tree, src, mut w, .Then, then_branch, inside)
+            match else_branch {
+                .Some(e) if tree.exprs[e.index()].kind is .If => visit(tree, src, mut w, e, parent),
+                .Some(e) => branch(tree, src, mut w, .Else, e, inside),
+                .None => {
+                    let r = add_region(mut w, .NotTaken, span(tree, id).0, span(tree, cond).1, inside)
+                    insert(mut w, span(tree, then_branch).1, .MissingElse { id: r })
+                },
+            }
+        },
+        .Match { scrutinee, arms } => {
+            visit(tree, src, mut w, scrutinee, parent)
+            visit_arms(tree, src, mut w, .Arm, arms, parent)
+        },
+        .Try { body, arms, .. } => {
+            visit(tree, src, mut w, body, parent)
+            visit_arms(tree, src, mut w, .CatchArm, arms, parent)
+        },
+        .For { start, end, body, otherwise, .. } => {
+            visit(tree, src, mut w, start, parent)
+            if end is .Some(e) { visit(tree, src, mut w, e, parent) }
+            branch(tree, src, mut w, .Loop, body, inside)
+            if otherwise is .Some(o) { branch(tree, src, mut w, .LoopElse, o, inside) }
+        },
+        .While { cond, body } => {
+            visit(tree, src, mut w, cond, parent)
+            branch(tree, src, mut w, .Loop, body, inside)
+        },
+        .Closure { body, .. } => branch(tree, src, mut w, .Closure, body, inside),
+        .Default { operand, fallback } => {
+            visit(tree, src, mut w, operand, parent)
+            branch(tree, src, mut w, .Fallback, fallback, inside)
+        },
+        .Binary { op, lhs, rhs } if op == std.meta.BinOp.And || op == std.meta.BinOp.Or => {
+            visit(tree, src, mut w, lhs, parent)
+            if binds(tree, rhs) { visit(tree, src, mut w, rhs, parent) } else {
+                let (lo, hi) = span(tree, rhs)
+                let r = add_region(mut w, if op == std.meta.BinOp.And { .AndRight } else { .OrRight }, lo, hi, inside)
+                insert(mut w, lo, .OpenRight { id: r })
+                visit(tree, src, mut w, rhs, r)
+                insert(mut w, hi, .CloseRight)
+            }
+        },
+        _ => for c in children(kind) { visit(tree, src, mut w, c, parent) },
+    }
+}
+
+priv fn visit_arms(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kind, arms: Vec<blood_syntax.SurfaceArm>, parent: u64) {
+    for a in arms {
+        if a.guard is .Some(g) { visit(tree, src, mut w, g, parent) }
+        branch_from(tree, src, mut w, kind, tree.pats[a.pat.index()].span.lo.to_u64(), a.body, .Some(parent))
+    }
+}
+
+/// Names a function as it stands now, so that a rewritten one is given another chance.
+pub fn as_written(function: str, body: str) -> str { "$function ${std.hash.fnv1a(std.bytes.of_str(body))}" }
+
+/// Whether a function runs only inside the compiler, where nothing can be counted.
+priv fn compile_time(tree: blood_syntax.Surface, src: str, params: Vec<blood_syntax.SurfaceParam>) -> bool {
+    for p in params {
+        let at = tree.types[p.ty.index()].span
+        let ty: view str = src[at.lo.to_u64()..at.hi.to_u64()]
+        if ty.contains("std.meta.") { return true }
+    }
+    false
+}
+
+priv fn function(tree: blood_syntax.Surface, src: str, mut w: Walk, it: blood_syntax.SurfaceItem, owner: str, skip: Vec<str>) {
+    let blood_syntax.SurfaceItemKind.Fn { params, body, .. } = it.kind else { return }
+    if compile_time(tree, src, params) { return }
+    w.function = if owner == "" { it.name.clone() } else { "$owner.${it.name}" }
+    let (lo, hi) = span(tree, body)
+    if skip.contains(as_written(w.function, src[lo..hi])) { w.found.skipped.push(w.function.clone()); return }
+    // The item's own span starts at its attributes, which never run.
+    let head = it.name_span.lo.to_u64()
+    while head > 0 && src.byte(head - 1) != '\n' { head -= 1 }
+    branch_from(tree, src, mut w, .Function, head, body, .None)
+}
+
+/// How many inputs `blood test` tries for a test that takes a `std.Tape`, unless told otherwise.
+priv const TAPE_CASES: u64 = 8
+
+/// Blood runs tests that take a `std.Tape` in its interpreter, where marks count nothing. Its inputs
+/// are `std.tape.fresh(0)` to `fresh(7)`, so a plain test that loops over those runs the same code
+/// natively.
+priv fn tape_test(tree: blood_syntax.Surface, src: str, mut w: Walk, it: blood_syntax.SurfaceItem) {
+    let blood_syntax.SurfaceItemKind.Test { params, body, is_prop, .. } = it.kind else { return }
+    if is_prop || params.len() == 0 { return }
+    let (lo, hi) = span(tree, body)
+    if src.byte(lo) != '{' { return }
+    let tape = params[params.len() - 1]
+    let ty = tree.types[tape.ty.index()].span
+    if src[ty.lo.to_u64()..ty.hi.to_u64()] != "std.Tape" || params.len() > 2 { return }
+    let seed = if params.len() == 2 { params[0].name.clone() } else { "blood_cov_seed" }
+    let head = it.name_span.hi.to_u64()
+    let text = " { for $seed: u64 in 0..$TAPE_CASES { let ${tape.name} = std.tape.fresh($seed); "
+    for i in head..lo { if src.byte(i) == '\n' { text.push("\n") } }
+    w.found.edits.push(Edit { lo: head, hi: lo, text: .Plain { text } })
+    insert(mut w, hi, .Plain { text: " } }" })
+}
+
+/// Whether a file holds tests, which are run and not measured.
+pub fn is_test_file(path: str) -> bool {
+    path.ends_with("_tests.blood") || path.ends_with("_spec.blood") || path == "tests.blood" || path.ends_with("/tests.blood")
+}
+
+/// The regions of `src`. Functions in `skip` (see `as_written`) get no marks. `measured` is false for a test
+/// file, which only needs its `std.Tape` tests rewritten.
+pub fn find(src: str, skip: Vec<str>, measured: bool) -> Found fails { blood_syntax.Rejected } {
+    let tree = blood_syntax.parse(src)?
+    let w = Walk { found: Found { regions: [], skipped: [], edits: [] }, function: "" }
+    for it in tree.items {
+        tape_test(tree, src, mut w, it)
+        if !measured { continue }
+        function(tree, src, mut w, it, "", skip)
+        match it.kind {
+            .Impl { for_ty, members, .. } => {
+                let at = tree.types[for_ty.index()].span
+                let owner = src[at.lo.to_u64()..at.hi.to_u64()].clone()
+                for m in members { function(tree, src, mut w, tree.members[m.index()], owner, skip) }
+            },
+            .Layer { members, .. } | .Trait { members, .. } | .Service { members, .. } => {
+                for m in members { function(tree, src, mut w, tree.members[m.index()], it.name, skip) }
+            },
+            _ => (),
+        }
+    }
+    w.found
+}
+
+/// `src` with its marks written in. Region `i` gets id `base + i`.
+pub fn marked(src: str, found: Found, base: u64) -> str {
+    // Edits at one spot stay in the order the walk made them, which nests them correctly.
+    let order: Vec<u64> = [i for i in 0..found.edits.len()]
+    order.sort_by { a, b =>
+        let (x, y) = (found.edits[a].lo, found.edits[b].lo)
+        if x == y { a.cmp(b) } else { x.cmp(y) }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() * 2)
+    let copied: u64 = 0
+    for i in order {
+        let e = found.edits[i]
+        out.push_str(src[copied..e.lo])
+        copied = e.hi
+        match e.text {
+            .Statement { id } => out.push_str("let _ = ${mark(base + id)}; "),
+            .OpenBlock { id } => out.push_str("{ let _ = ${mark(base + id)}; "),
+            .CloseBlock => out.push_str(" }"),
+            .OpenRight { id } => out.push_str("(${mark(base + id)} != 0 && ("),
+            .CloseRight => out.push_str("))"),
+            .MissingElse { id } => out.push_str(" else { let _ = ${mark(base + id)} }"),
+            .Plain { text } => out.push_str(text),
+        }
+    }
+    out.push_str(src[copied..])
+    std.text.from_utf8_lossy(out.view_of())
+}
