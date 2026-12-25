@@ -39,6 +39,13 @@ test "the right side of && and || is marked in place" {
     assert shown("fn f() -> bool { a && b || c }")? == "fn f() -> bool { let _ = <0>; a && (<1> != 0 && (b)) || (<2> != 0 && (c)) }"
 }
 
+test "an index that branches is named first, so a bare number in it keeps its type" {
+    assert shown("fn f() -> u64 { xs[if a { i } else { 0 }] }")? == "fn f() -> u64 { let _ = <0>; xs[{ let blood_cov_index = if a { let _ = <1>; i } else { let _ = <2>; 0 }; blood_cov_index }] }"
+    assert shown("fn f() -> u64 { xs[1 + match a { 0 => i, _ => 0 }] }")? == "fn f() -> u64 { let _ = <0>; xs[{ let blood_cov_index = 1 + match a { 0 => { let _ = <1>; i }, _ => { let _ = <2>; 0 } }; blood_cov_index }] }"
+    assert shown("fn f() { s[if a { i } else { 0 }..n] }")? == "fn f() { let _ = <0>; s[{ let blood_cov_index = if a { let _ = <1>; i } else { let _ = <2>; 0 }; blood_cov_index }..n] }"
+    assert shown("fn f() -> u64 { xs[i + 1] }")? == "fn f() -> u64 { let _ = <0>; xs[i + 1] }"
+}
+
 test "a pattern test on the right of && keeps its names visible" {
     assert kinds("fn f() { if a && b is .Some(v) { g(v) } }")? == [.Function, .Then, .NotTaken]
 }

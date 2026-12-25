@@ -20,14 +20,14 @@ Take these three functions from [`fixture/src/toy.blood`](fixture/src/toy.blood)
 
 ```
 $ blood-cov test
-ok listed=0 picked=8 executed=8 passed=8 failed=0 skipped=0 refused=0
- 66.6%  src/toy.blood  (22/33)
+ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
+ 65.8%  src/toy.blood  (27/41)
         src/toy.blood:20  small_or_zero: ?? fallback
         src/toy.blood:26  both: right side of &&
         src/toy.blood:33  evens: if branch
         ...
 
-66.6% of regions ran (22 of 33)
+65.8% of regions ran (27 of 41)
 ```
 
 No test makes `small` fail, passes `true` as the first argument of `both`, or gives `evens` an even number. Line coverage would call all three functions fully covered.
@@ -120,8 +120,8 @@ The report says whether a region ran, never how many times. In LCOV every count 
 ### JSON
 
 ```json
-{"regions":33,"run":25,"percent":"75.7",
- "files":[{"path":"src/toy.blood","regions":33,"run":25,
+{"regions":41,"run":30,"percent":"73.1",
+ "files":[{"path":"src/toy.blood","regions":41,"run":30,
            "gaps":[{"line":11,"end_line":11,"kind":"match arm","function":"size"}]}],
  "unmeasured":[]}
 ```

@@ -65,6 +65,10 @@ priv enum Text {
     OpenRight { id: u64 },
     CloseRight,
     MissingElse { id: u64 },
+    /// An index becomes a block that names it first. Beside a mark, a bare number in one of its
+    /// branches has no type unless a `let` gives it one.
+    OpenIndex,
+    CloseIndex,
     Plain { text: str },
 }
 
@@ -339,8 +343,33 @@ priv fn visit(tree: blood_syntax.Surface, src: str, mut w: Walk, id: blood_synta
                 insert(mut w, hi, .CloseRight)
             }
         },
+        .Index { base, index } => {
+            visit(tree, src, mut w, base, parent)
+            visit_index(tree, src, mut w, index, parent)
+        },
+        .ByteSlice { base, lo, hi } => {
+            visit(tree, src, mut w, base, parent)
+            if lo is .Some(i) { visit_index(tree, src, mut w, i, parent) }
+            if hi is .Some(i) { visit_index(tree, src, mut w, i, parent) }
+        },
         _ => for c in children(kind) { visit(tree, src, mut w, c, parent) },
     }
+}
+
+/// Whether `id` holds a branch whose value could be a bare number.
+priv fn branches(tree: blood_syntax.Surface, id: blood_syntax.SurfaceExprId) -> bool {
+    let kind = tree.exprs[id.index()].kind
+    if kind is .If { .. } || kind is .Match { .. } || kind is .Try { .. } { return true }
+    for c in children(kind) { if branches(tree, c) { return true } }
+    false
+}
+
+priv fn visit_index(tree: blood_syntax.Surface, src: str, mut w: Walk, id: blood_syntax.SurfaceExprId, parent: u64) {
+    if !branches(tree, id) { visit(tree, src, mut w, id, parent); return }
+    let (lo, hi) = span(tree, id)
+    insert(mut w, lo, .OpenIndex)
+    visit(tree, src, mut w, id, parent)
+    insert(mut w, hi, .CloseIndex)
 }
 
 priv fn visit_arms(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kind, arms: Vec<blood_syntax.SurfaceArm>, parent: u64) {
@@ -350,8 +379,11 @@ priv fn visit_arms(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kind
     }
 }
 
+/// Raise this when marks are written differently, so that functions skipped before are tried again.
+priv const MARKING: u64 = 2
+
 /// Names a function as it stands now, so that a rewritten one is given another chance.
-pub fn as_written(function: str, body: str) -> str { "$function ${std.hash.fnv1a(std.bytes.of_str(body))}" }
+pub fn as_written(function: str, body: str) -> str { "$function ${std.hash.fnv1a(std.bytes.of_str("$MARKING $body"))}" }
 
 /// Whether a function runs only inside the compiler, where nothing can be counted.
 priv fn compile_time(tree: blood_syntax.Surface, src: str, params: Vec<blood_syntax.SurfaceParam>) -> bool {
@@ -447,6 +479,8 @@ pub fn marked(src: str, found: Found, base: u64) -> str {
             .OpenRight { id } => out.push_str("(${mark(base + id)} != 0 && ("),
             .CloseRight => out.push_str("))"),
             .MissingElse { id } => out.push_str(" else { let _ = ${mark(base + id)} }"),
+            .OpenIndex => out.push_str("{ let blood_cov_index = "),
+            .CloseIndex => out.push_str("; blood_cov_index }"),
             .Plain { text } => out.push_str(text),
         }
     }
