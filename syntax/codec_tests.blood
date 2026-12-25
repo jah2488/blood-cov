@@ -1,0 +1,33 @@
+namespace blood_syntax.codec;
+
+test "every number type is known by its name, with its size" {
+    let said: Vec<str> = []
+    for name in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64"] {
+        let row = scalar_row(scalar_spelled(name) ?? std.meta.Scalar.Bool)
+        let letter = if row.float { "f" } else if row.signed { "i" } else { "u" }
+        said.push("$letter${row.bits}")
+    }
+    assert said == ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64"]
+    assert scalar_spelled("bool") is .None && scalar_row(std.meta.Scalar.Bool).bits == 1
+}
+
+test "a suffix is read from the end of a number, and hex has no float ones" {
+    let text: [u8] = "1f32"
+    assert numeric_suffix_bytes(text, 1, 4, false) is .Some(std.meta.Scalar.F32)
+    assert numeric_suffix_bytes(text, 1, 4, true) is .None
+    assert numeric_suffix_bytes(text, 0, 4, false) is .None && numeric_suffix_bytes(text, 3, 2, false) is .None && numeric_suffix_bytes(text, 2, 5, false) is .None
+    let odd: [u8] = [255, 254]
+    assert numeric_suffix_bytes(odd, 0, 2, false) is .None
+}
+
+test "a prefix names its base in either case" {
+    let prefixes: [u8] = "xXoObB1"
+    assert [integer_radix(c) for c in prefixes] == [16u8, 16u8, 8u8, 8u8, 2u8, 2u8, 0u8]
+}
+
+test "each type holds as much as it should" {
+    assert integer_magnitude_limit("", false) is .Some(std.u64.MAX) && integer_magnitude_limit("", true) is .Some(9223372036854775808)
+    assert integer_magnitude_limit("u8", false) is .Some(255) && integer_magnitude_limit("u8", true) is .None
+    assert integer_magnitude_limit("i8", false) is .Some(127) && integer_magnitude_limit("i8", true) is .Some(128)
+    assert integer_magnitude_limit("f32", false) is .None && integer_magnitude_limit("odd", false) is .None
+}

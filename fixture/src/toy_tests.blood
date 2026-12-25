@@ -10,4 +10,5 @@ test "doubled works" { assert doubled([1, 2]) == [4] }
 test "nearest works" { assert nearest([5, 6], 0) == 5 }
 test "from works" { assert from("abcd", true) == "abcd" }
 test "at_small works" { assert at_small([5, 6], 0) == 5 }
+test "guarded works" { assert guarded(0, true) == 1 }
 test "tape works" (seed: u64, mut t: std.Tape) { assert from_tape(t.uint_span(0, 999)) }

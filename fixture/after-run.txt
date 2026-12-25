@@ -1,4 +1,4 @@
- 73.1%  src/toy.blood  (30/41)
+ 72.7%  src/toy.blood  (32/44)
         src/toy.blood:11  size: match arm
         src/toy.blood:20  small_or_zero: ?? fallback
         src/toy.blood:26  both: right side of &&
@@ -10,5 +10,6 @@
         src/toy.blood:58  nearest: else branch
         src/toy.blood:60  from: else branch
         src/toy.blood:62  at_small: catch arm
+        src/toy.blood:64  guarded: match arm
 
-73.1% of regions ran (30 of 41)
+72.7% of regions ran (32 of 44)

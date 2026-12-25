@@ -91,20 +91,29 @@ pub fn is_member(dir: str, members: Vec<str>) -> bool {
     false
 }
 
-/// The nearest folder at or above `path` that holds a package.
+/// The nearest folder above `path` that holds a package.
 priv fn package_of(path: str, packages: Set<str>) -> Option<str> {
     let dir = path.clone()
     loop {
         dir = std.path.parent(dir) ?? return .None
-        if dir == "." { dir = "" }
         if packages.contains(dir) { return .Some(dir) }
-        if dir == "" { return .None }
     }
 }
 
+/// The folder `path` is in: `""` at the top of the project.
 priv fn folder(path: str) -> str {
-    let dir = std.path.parent(path) ?? ""
-    if dir == "." { "" } else { dir }
+    let end = std.text.rfind(path, "/") ?? return ""
+    path[..end].clone()
+}
+
+/// Whether `path` is a file called `name`, in any folder.
+pub fn is_named(path: str, name: str) -> bool { path == name || path.ends_with("/$name") }
+
+/// Where the ids of the next file start, after one that starts at `base` and has `count` regions.
+priv fn next_base(base: u64, count: u64) -> u64 fails { Problem } {
+    let next = (base + count + BLOCK - 1) / BLOCK * BLOCK
+    if next > SLOTS { fail Problem { message: "this project has more than $SLOTS regions" } }
+    next
 }
 
 /// Read the project and decide every mark. `skip` lists functions to leave alone, as `refused` names them.
@@ -112,13 +121,12 @@ pub fn Project.plan(p: Project, skip: Vec<str>) -> Plan needs { std.sys.Fs } fai
     let plan = Plan { sources: [], unmeasured: [], marked: Map.new(), tree: Tree {} }
     scan(p.root, "", mut plan.tree)?
     let packages: Set<str> = Set.new()
-    for f in plan.tree.files { if f == "package.blood" || f.ends_with("/package.blood") { packages.insert(folder(f)) } }
+    for f in plan.tree.files { if is_named(f, "package.blood") { packages.insert(folder(f)) } }
     let workspace = std.path.join(p.root, "workspace.blood")
     let listed: Vec<str> = if std.sys.Fs.exists(workspace)? { members(std.sys.Fs.read_text(workspace)?) } else { ["."] }
     let next: u64 = 0
     for path in plan.tree.files {
-        let name = std.path.file_name(path) ?? path.clone()
-        if !name.ends_with(".blood") || name == "package.blood" || name == "workspace.blood" { continue }
+        if !path.ends_with(".blood") || is_named(path, "package.blood") || is_named(path, "workspace.blood") { continue }
         let .Some(package) = package_of(path, packages) else { continue }
         if !is_member(package, listed) { continue }
         let text = std.sys.Fs.read_text(std.path.join(p.root, path))?
@@ -136,8 +144,7 @@ pub fn Project.plan(p: Project, skip: Vec<str>) -> Plan needs { std.sys.Fs } fai
         if !measured { continue }
         let count = found.regions.len()
         plan.sources.push(Source { path: path.clone(), text, regions: found.regions, base: next })
-        next = (next + count + BLOCK - 1) / BLOCK * BLOCK
-        if next > SLOTS { fail Problem { message: "this project has more than $SLOTS regions" } }
+        next = next_base(next, count)?
     }
     plan
 }

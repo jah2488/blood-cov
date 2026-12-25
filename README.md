@@ -20,14 +20,14 @@ Take these three functions from [`fixture/src/toy.blood`](fixture/src/toy.blood)
 
 ```
 $ blood-cov test
-ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
- 65.8%  src/toy.blood  (27/41)
+ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0
+ 65.9%  src/toy.blood  (29/44)
         src/toy.blood:20  small_or_zero: ?? fallback
         src/toy.blood:26  both: right side of &&
         src/toy.blood:33  evens: if branch
         ...
 
-65.8% of regions ran (27 of 41)
+65.9% of regions ran (29 of 44)
 ```
 
 No test makes `small` fail, passes `true` as the first argument of `both`, or gives `evens` an even number. Line coverage would call all three functions fully covered.
@@ -120,8 +120,8 @@ The report says whether a region ran, never how many times. In LCOV every count 
 ### JSON
 
 ```json
-{"regions":41,"run":30,"percent":"73.1",
- "files":[{"path":"src/toy.blood","regions":41,"run":30,
+{"regions":44,"run":32,"percent":"72.7",
+ "files":[{"path":"src/toy.blood","regions":44,"run":32,
            "gaps":[{"line":11,"end_line":11,"kind":"match arm","function":"size"}]}],
  "unmeasured":[]}
 ```
@@ -139,6 +139,7 @@ These are left out silently:
 
 - Expressions inside `"${...}"`.
 - The right side of `&&` when it tests a pattern with `is`.
+- Branches inside the guard of a `match` or `catch` arm. The arm itself counts.
 - Contracts, `const` values, and functions that take a `std.meta` type.
 - Anything that runs in Blood's interpreter: `prop` tests, `--fuzz`, `--replay` and `--engine vm`. A `test` that takes a `std.Tape` does count. It runs natively on the first 8 inputs.
 
@@ -185,11 +186,13 @@ The parser in `syntax/` is Blood's own, copied from its source. A package can't 
 | `src/main.blood` | The commands, and standing in for clang |
 
 ```sh
-bin/check           # unit tests, then the fixture on Blood 0.0.21 and 0.0.22
+bin/check           # unit tests, the fixture on Blood 0.0.21 and 0.0.22, then blood-cov on itself
 bin/check 0.0.23    # the same on another version you have installed
 ```
 
 `bin/check` measures the project in `fixture/` and compares the report exactly, so it fails if a Blood release compiles marks differently. The fix for that is `BLACK_BOX` in `src/marks.blood`.
+
+It also runs blood-cov on itself, and fails when less than 99.9% of its own regions ran. That leaves out the parser in `syntax/vendored/`, which Blood tests.
 
 When Blood gains new syntax, `bin/vendor-syntax PATH-TO-BLOOD-SOURCE` updates the parser.
 

@@ -210,7 +210,7 @@ priv fn run(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let name = (std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? ""
-        if name.ends_with("/$CC_NAME") { return compile(std.path.parent(name) ?? ".") }
+        if name.ends_with("/$CC_NAME") { return compile(folder(name)) }
         cli.run_as<Options>("blood-cov", "", |opts: Options| -> u8 { run(opts) })
     }
 }

@@ -208,7 +208,8 @@ priv fn exits(tree: blood_syntax.Surface, id: blood_syntax.SurfaceExprId, in_loo
         .Break { .. } | .Recur { .. } if !in_loop => true,
         .Fail { .. } | .Propagate { .. } if !caught => true,
         .Closure { .. } => false,
-        .TryResult { operand } => exits(tree, operand, in_loop, true),
+        // `try { .. }` catches every failure inside. `try g(h()?)` catches only `g`'s own.
+        .TryResult { operand } => exits(tree, operand, in_loop, caught || tree.exprs[operand.index()].kind is .Block),
         .Try { body, arms, pass_on } => {
             if exits(tree, body, in_loop, caught || !pass_on) { return true }
             for a in arms { if exits(tree, a.body, in_loop, caught) { return true } }
@@ -242,9 +243,10 @@ priv fn branch_from(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kin
     let (lo, hi) = span(tree, id)
     let r = add_region(mut w, kind, lo, hi, parent)
     w.found.regions[r].head = head
-    if tree.exprs[id.index()].kind is .Block { stmts, tail } && src.byte(lo) == '{' {
-        let first = if stmts.len() > 0 { stmts[0] } else { tail ?? id }
-        insert(mut w, span(tree, first).0, .Statement { id: r })
+    let expr = tree.exprs[id.index()].kind
+    if expr is .Block { .. } && src.byte(lo) == '{' {
+        // The parser gives even `{}` something inside: a `()` just before its closing brace.
+        insert(mut w, span(tree, children(expr)[0]).0, .Statement { id: r })
         visit(tree, src, mut w, id, r)
     } else {
         insert(mut w, lo, .OpenBlock { id: r })
@@ -374,13 +376,13 @@ priv fn visit_index(tree: blood_syntax.Surface, src: str, mut w: Walk, id: blood
 
 priv fn visit_arms(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kind, arms: Vec<blood_syntax.SurfaceArm>, parent: u64) {
     for a in arms {
-        if a.guard is .Some(g) { visit(tree, src, mut w, g, parent) }
+        // Its guard gets no marks: Blood only lets one read, and a mark is more than that.
         branch_from(tree, src, mut w, kind, tree.pats[a.pat.index()].span.lo.to_u64(), a.body, .Some(parent))
     }
 }
 
 /// Raise this when marks are written differently, so that functions skipped before are tried again.
-priv const MARKING: u64 = 2
+priv const MARKING: u64 = 3
 
 /// Names a function as it stands now, so that a rewritten one is given another chance.
 pub fn as_written(function: str, body: str) -> str { "$function ${std.hash.fnv1a(std.bytes.of_str("$MARKING $body"))}" }
@@ -417,6 +419,7 @@ priv fn tape_test(tree: blood_syntax.Surface, src: str, mut w: Walk, it: blood_s
     let blood_syntax.SurfaceItemKind.Test { params, body, is_prop, .. } = it.kind else { return }
     if is_prop || params.len() == 0 { return }
     let (lo, hi) = span(tree, body)
+    // The body can also be `provide { .. } { .. }`, which is no block to wrap a loop around.
     if src.byte(lo) != '{' { return }
     let tape = params[params.len() - 1]
     let ty = tree.types[tape.ty.index()].span
@@ -431,7 +434,7 @@ priv fn tape_test(tree: blood_syntax.Surface, src: str, mut w: Walk, it: blood_s
 
 /// Whether a file holds tests, which are run and not measured.
 pub fn is_test_file(path: str) -> bool {
-    path.ends_with("_tests.blood") || path.ends_with("_spec.blood") || path == "tests.blood" || path.ends_with("/tests.blood")
+    path.ends_with("_tests.blood") || path.ends_with("_spec.blood") || is_named(path, "tests.blood")
 }
 
 /// The regions of `src`. Functions in `skip` (see `as_written`) get no marks. `measured` is false for a test

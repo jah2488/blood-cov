@@ -1,0 +1,5 @@
+namespace blood_cov
+
+test "a program that was stopped gives the exit code a shell would" {
+    assert exit_code(.Code { code: 3 }) == 3 && exit_code(.Signal { number: 9 }) == 137 && exit_code(.Unknown) == 1
+}

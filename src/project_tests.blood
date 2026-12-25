@@ -65,10 +65,130 @@ test "only a change to Blood source makes old hits stale" {
         std.sys.write_text(std.path.join(root, "app/data.txt"), "atad")?
         assert hits_survive(p)?
         assert std.sys.Fs.read_text(std.path.join(p.work(), "app/data.txt"))? == "atad"
+        std.sys.Fs.remove(std.path.join(root, "app/data.txt"))?
+        assert hits_survive(p)?
+        assert !std.sys.Fs.exists(std.path.join(p.work(), "app/data.txt"))?
         std.sys.write_text(std.path.join(root, "app/src/a.blood"), "fn f() -> u64 { 2 }\n")?
         assert !hits_survive(p)?
         std.sys.Fs.remove(std.path.join(root, "other/src/b.blood"))?
         assert !hits_survive(p)?
         assert !std.sys.Fs.exists(std.path.join(p.work(), "other/src/b.blood"))?
+    }
+}
+
+test "members that are missing or left open come out as none" {
+    assert members("Workspace { members: }") == []
+    assert members("Workspace { members: [\"a\"") == []
+}
+
+test "a file belongs to the nearest package above it" {
+    let packages: Set<str> = Set.new()
+    packages.insert("a")
+    assert package_of("a/src/x.blood", packages) is .Some("a")
+    assert package_of("b/x.blood", packages) is .None
+    packages.insert("")
+    assert package_of("b/x.blood", packages) is .Some("")
+}
+
+test "each file's ids start on a fresh block, until there are too many" {
+    assert next_base(0, 0)? == 0 && next_base(0, 1)? == 256 && next_base(256, 256)? == 512
+    assert next_base(SLOTS - 256, 256)? == SLOTS
+    assert (try next_base(SLOTS - 256, 257)) is .Err(_)
+}
+
+test "a folder with no package above it is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let found: Option<Project> = try Project.find(std.path.resolve(tmp.path())?)
+        assert found is .None
+    }
+}
+
+test "a package on its own is a project, up to the first workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"a\" }")?
+        std.sys.write_text(std.path.join(root, "src/a.blood"), "fn f() {}\n")?
+        let p = Project.find(std.path.join(root, "src"))?
+        assert p.root == root
+        assert [s.path.clone() for s in p.plan([])?.sources] == ["src/a.blood"]
+    }
+}
+
+test "files that can't be measured are copied as they are, and those in a member are reported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        sample(root)?
+        std.sys.write_text(std.path.join(root, "loose.blood"), "fn l() {}\n")?
+        std.sys.write_text(std.path.join(root, "app/src/odd.blood"), "fn ) {\n")?
+        let p = Project.find(root)?
+        let skip: Vec<str> = ["app/src/a.blood ${as_written("f", "{ 1 }")}"]
+        let plan = p.plan(skip)?
+        assert plan.unmeasured == ["app/src/a.blood: f doesn't compile with marks in it", "app/src/odd.blood: blood-cov can't parse this file"]
+        p.sync(plan)?
+        assert std.sys.Fs.read_text(std.path.join(p.work(), "loose.blood"))? == "fn l() {}\n"
+        assert std.sys.Fs.read_text(std.path.join(p.work(), "app/src/odd.blood"))? == "fn ) {\n"
+    }
+}
+
+test "links point where the originals did, and go when they go" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = std.path.resolve(tmp.path())?
+        let root = std.path.join(top, "project")
+        std.sys.Fs.make_dir_all(root)?
+        sample(root)?
+        std.sys.write_text(std.path.join(top, "outside.txt"), "out")?
+        std.sys.Fs.symlink("data.txt", std.path.join(root, "app/near"))?
+        std.sys.Fs.symlink("../../outside.txt", std.path.join(root, "app/far"))?
+        std.sys.Fs.symlink("/dev/null", std.path.join(root, "app/fixed"))?
+        let p = Project.find(root)?
+        // Twice, since a link that is already right is left alone.
+        for _ in 0..2 {
+            p.sync(p.plan([])?)?
+            assert std.sys.Fs.read_link(std.path.join(p.work(), "app/near"))? == "data.txt"
+            assert std.sys.Fs.read_text(std.path.join(p.work(), "app/far"))? == "out"
+            assert std.sys.Fs.read_link(std.path.join(p.work(), "app/fixed"))? == "/dev/null"
+        }
+        std.sys.Fs.remove(std.path.join(root, "app/near"))?
+        p.sync(p.plan([])?)?
+        assert (try std.sys.Fs.lstat(std.path.join(p.work(), "app/near"))) is .Err(_)
+    }
+}
+
+test "a copy that was damaged is written again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        sample(root)?
+        let p = Project.find(root)?
+        p.sync(p.plan([])?)?
+        let copy = std.path.join(p.work(), "app/src/a.blood")
+        let bytes: Vec<u8> = [255, 254]
+        std.sys.Fs.write(copy, bytes)?
+        p.sync(p.plan([])?)?
+        assert std.sys.Fs.read_text(copy)?.contains(mark(0))
+    }
+}
+
+test "the functions to skip are remembered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        sample(root)?
+        let p = Project.find(root)?
+        std.sys.Fs.make_dir_all(p.cov)?
+        assert p.read_skipped()? == []
+        p.write_skipped(["a f 1", "b g 2"])?
+        assert p.read_skipped()? == ["a f 1", "b g 2"]
     }
 }

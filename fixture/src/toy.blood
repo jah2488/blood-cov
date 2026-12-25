@@ -60,3 +60,5 @@ pub fn nearest(xs: [u64; 2], i: u64) -> u64 { xs[if i < 2 { i } else { 1 }] }
 pub fn from(s: str, all: bool) -> str { s[if all { 0 } else { s.len() / 2 }..].clone() }
 
 pub fn at_small(xs: [u64; 2], n: u64) -> u64 { xs[try { small(n)? } catch { TooBig { .. } => 1 }] }
+
+pub fn guarded(n: u64, on: bool) -> u64 { match n { 0 if on && n < 5 => 1, _ => 2 } }

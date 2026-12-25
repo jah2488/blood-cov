@@ -50,6 +50,10 @@ test "a pattern test on the right of && keeps its names visible" {
     assert kinds("fn f() { if a && b is .Some(v) { g(v) } }")? == [.Function, .Then, .NotTaken]
 }
 
+test "a match guard gets no marks, because Blood only lets it read" {
+    assert shown("fn f() -> u64 { match a { 0 if b && c => 1, _ => 2 } }")? == "fn f() -> u64 { let _ = <0>; match a { 0 if b && c => { let _ = <1>; 1 }, _ => { let _ = <2>; 2 } } }"
+}
+
 test "code after a possible early exit is its own region" {
     assert kinds("fn f() { g()?\n h() }")? == [.Function, .After]
     assert kinds("fn f() { let x = g()?\n h(x) }")? == [.Function, .After]
@@ -61,7 +65,8 @@ test "exits that stay inside their loop, try or closure don't split the block" {
     assert kinds("fn f() { for x in xs { break }\n h() }")? == [.Function, .Loop]
     assert kinds("fn f() { try { g()? } catch { E { .. } => () }\n h() }")? == [.Function, .CatchArm]
     assert kinds("fn f() { xs.each { x => return }\n h() }")? == [.Function, .Closure]
-    assert kinds("fn f() { let _ = try g()?\n h() }")? == [.Function]
+    assert kinds("fn f() { let _ = try g()\n h() }")? == [.Function]
+    assert kinds("fn f() { let _ = try { g(h()?)? }\n h() }")? == [.Function]
 }
 
 test "an assertion pattern has no else to mark" {
@@ -97,4 +102,93 @@ test "a test that takes a Tape loops over the inputs blood test would try" {
     let found = find(src, [], false)?
     assert found.regions.len() == 0
     assert marked(src, found, 0) == "test \"t\" { for seed: u64 in 0..8 { let t = std.tape.fresh(seed); { g(mut t) } } }"
+}
+
+test "every kind has words for the report, all different" {
+    let all: Vec<Kind> = [.Function, .Then, .Else, .NotTaken, .Arm, .CatchArm, .Loop, .LoopElse, .Closure, .Fallback, .AndRight, .OrRight, .LetElse, .After]
+    let said: Set<str> = Set.new()
+    for k in all { said.insert(k.label()) }
+    assert said.len() == all.len()
+}
+
+/// The regions in `code` as the whole body of a function, without the function's own.
+priv fn inside(code: str) -> Vec<Kind> fails { blood_syntax.Rejected } { kinds("fn f() {\n$code\n}")?[1..].to_vec() }
+
+/// Every kind of expression that holds another, with `@` where it goes.
+priv fn holders() -> Vec<str> {
+    [
+        "-(@)", "!(@)", "(@) + 1", "(@).field", "(@).call(1)", "g(1, @)", "xs.g(@)", "g(@)?", "try g(@)", "xs[@]", "xs[@..]", "xs[..@]",
+        "(@) is .Some(_)", "fail E { n: @ }", "g(move (@))", "return @", "E { n: @ }", "E { n: 1, ..(@) }", "x = @", "x += @", "[@, 1]", "[@; 4]", "(@, 1)",
+        "assert @", "defer g(@)\n1", "errdefer g(@)\n1", "scope { @ }", "scope { fork { @ } }", "all { @, 1 }", "race { @, 1 }",
+        "with_timeout(@) { 1 }", "provide { A = g(@) } { 1 }", "provide { A } { @ }",
+    ]
+}
+
+test "a branch is found inside every kind of expression" {
+    let missed: Vec<str> = []
+    for h in holders() {
+        let found = inside(h.replace("@", "if a { b } else { c }"))?
+        if !found.contains(.Then) || !found.contains(.Else) { missed.push(h.clone()) }
+    }
+    assert missed == []
+    assert inside("[if a { b } else { c } for x in xs if d]")? == [.Then, .Else]
+    assert inside("[x for x in 0..n if (if a { b } else { c })]")? == [.Then, .Else]
+    assert inside("loop (i: u64 = if a { b } else { c }) { break i }")? == [.Then, .Else]
+    assert inside("loop (i: u64 = n) { continue(if a { b } else { c }) }")? == [.Then, .Else]
+}
+
+test "loops, their ends and else are marked, and so is what they loop over" {
+    assert inside("for i in 0..g(if a { b } else { c }) { h(i) } else { k() }")? == [.Then, .Else, .Loop, .LoopElse]
+    assert inside("while a && b { h() }")? == [.AndRight, .Loop]
+}
+
+test "an exit is found inside every kind of expression" {
+    let missed: Vec<str> = []
+    for h in holders() {
+        if h.contains("\n") { continue }
+        if !inside("${h.replace("@", "g()?")}\nh()")?.contains(.After) { missed.push(h.clone()) }
+    }
+    assert missed == []
+    for code in [
+        "if a { let x = 1\n g(x)?\n 2 } else { 3 }", "if a { let x = g()?\n 2 } else { 3 }", "if a { let .Some(x) = g()? else { 1 }\n 2 } else { 3 }",
+        "if a { defer g()?\n 2 } else { 3 }", "g()? ?? 1", "1 + match g()? { _ => 1 }", "while g()? { h() }",
+    ] {
+        if !inside("$code\nh()")?.contains(.After) { missed.push(code.clone()) }
+    }
+    assert missed == []
+}
+
+test "an exit counts wherever it is, unless something around it stops it" {
+    assert inside("defer g()?\nh()")? == [.After]
+    assert inside("errdefer g()\nh()?\nk()")? == [.After]
+    assert inside("try { return } catch { E { .. } => () }\nh()")? == [.CatchArm, .After]
+    assert inside("try { g()? } catch { E { .. } => return }\nh()")? == [.CatchArm, .After]
+    assert inside("for x in xs { if a { break } }\nh()")? == [.Loop, .Then, .NotTaken]
+    assert inside("loop (i: u64 = n) { continue(i) }\nh()")? == []
+    assert inside("if a { break }\nh()")? == [.Then, .NotTaken, .After]
+}
+
+test "a pattern test deeper on the right of && still keeps its names visible" {
+    assert inside("if a && (b && c is .Some(v)) { g(v) }")? == [.Then, .NotTaken]
+}
+
+test "functions in traits, layers and services are named after them" {
+    let found = find("trait T { fn a(x: Self) -> u64 { 1 } }\nservice S { fn b() -> u64 }\nlayer L: S { fn b() -> u64 { 2 } }", [], true)?
+    assert [r.function.clone() for r in found.regions] == ["T.a", "L.b"]
+}
+
+test "a test with only a Tape gets a seed, and one over several lines keeps them" {
+    let src = "test \"t\"\n    (mut t: std.Tape)\n{ g(mut t) }"
+    assert marked(src, find(src, [], false)?, 0) == "test \"t\" { for blood_cov_seed: u64 in 0..8 { let t = std.tape.fresh(blood_cov_seed); \n\n{ g(mut t) } } }"
+}
+
+test "tests blood-cov can't rewrite are left as they are" {
+    for src in ["prop \"p\" (n: u64) { assert n == n }", "test \"t\" (n: u64) { g(n) }", "test \"t\" (a: u64, b: u64, mut t: std.Tape) { g(mut t) }", "test \"t\" (mut t: std.Tape) provide { A } { g(mut t) }"] {
+        assert marked(src, find(src, [], false)?, 0) == src
+    }
+}
+
+test "only files named like tests are tests" {
+    assert is_test_file("tests.blood") && is_test_file("a/tests.blood") && is_test_file("a_tests.blood") && is_test_file("a/b_spec.blood")
+    assert !is_test_file("contests.blood") && !is_test_file("a.blood")
 }

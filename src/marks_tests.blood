@@ -36,3 +36,12 @@ test "a module that already declares open or mmap doesn't get a second declarati
 test "a folder with quotes or accents in its name survives as an LLVM string" {
     assert ir_string("a\"b\\c\u{e9}") == "a\\22b\\5Cc\\C3\\A9\\00"
 }
+
+test "a module that already declares both gets neither again" {
+    let .Some(has) = count_marks("declare i32 @open(ptr, i32, ...)\ndeclare ptr @mmap(ptr, i64, i32, i32, i32, i64)\n${black_box(as_signed(0))}", "/h") else { assert false; return }
+    assert has.split("declare ").len() == 3
+}
+
+test "a number too long to be a mark is left alone" {
+    assert count_marks(black_box("-99999999999999999999999"), "/h") is .None
+}
