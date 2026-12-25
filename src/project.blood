@@ -164,6 +164,18 @@ pub fn relink(target: str, at: str) needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.symlink(target, at)?
 }
 
+/// Write a file blood-cov can make again. `std.sys.write_text` waits for the disk each time, about
+/// 9 ms a file; this doesn't. Renaming replaces whatever was at `path`, where writing straight to it
+/// would follow a link out of the copy.
+pub fn write_scratch(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "$path.new"
+    let fd = std.sys.Fs.open(fresh, .Truncate)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    wrote?
+    std.sys.Fs.rename(fresh, path)?
+}
+
 /// Point a copied link at what the original pointed at, inside the copy if that was in the project.
 priv fn link_target(root: str, path: str, target: str) -> str {
     if std.path.is_abs(target) { return target.clone() }
@@ -185,7 +197,7 @@ pub fn Project.sync(p: Project, plan: Plan) needs { std.sys.Fs } fails { std.sys
         let copy = plan.marked.get_view(f)
         if (if copy is .Some(text) { says(to, text) } else { same_file(original, to) }) { continue }
         if f.ends_with(".blood") { p.drop_hits()? }
-        if copy is .Some(text) { std.sys.write_text(to, text)? } else { let _ = std.sys.Fs.copy_file(original, to)? }
+        if copy is .Some(text) { write_scratch(to, text)? } else { let _ = std.sys.Fs.copy_file(original, to)? }
     }
     for l in plan.tree.links {
         keep.insert(l.clone())
@@ -210,7 +222,7 @@ pub fn Project.sync(p: Project, plan: Plan) needs { std.sys.Fs } fails { std.sys
 /// earlier build has the old one mapped, and shrinking that would crash it.
 pub fn Project.clear_hits(p: Project) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fresh = "${p.hits()}.new"
-    std.sys.write_text(fresh, "")?
+    write_scratch(fresh, "")?
     let fd = std.sys.Fs.open(fresh, .ReadWrite)?
     let sized = try std.sys.Fs.truncate(fd, SLOTS)
     std.sys.Fs.close(move fd)?
@@ -224,7 +236,7 @@ pub fn Project.read_skipped(p: Project) -> Vec<str> needs { std.sys.Fs } fails {
 }
 
 pub fn Project.write_skipped(p: Project, skip: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(skipped_path(p), std.text.join(skip, "\n"))?
+    write_scratch(skipped_path(p), std.text.join(skip, "\n"))?
 }
 
 priv fn Project.drop_hits(p: Project) needs { std.sys.Fs } fails { std.sys.IoError } {

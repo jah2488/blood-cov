@@ -35,7 +35,7 @@ priv fn compile(cov: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
             if a.ends_with(".ll") {
                 if count_marks(std.sys.Fs.read_text(a)?, std.path.join(cov, "hits")) is .Some(counted) {
                     path = "$a.cov.ll"
-                    std.sys.write_text(path, counted)?
+                    write_scratch(path, counted)?
                 }
             }
             argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(path)))
@@ -125,7 +125,7 @@ priv fn prepare(bin: str, p: Project) -> Plan
     fails { std.sys.IoError, std.Malformed, Problem }
 {
     std.sys.Fs.make_dir_all(p.cov)?
-    std.sys.write_text(std.path.join(p.cov, ".gitignore"), "*\n")?
+    write_scratch(std.path.join(p.cov, ".gitignore"), "*\n")?
     relink(std.sys.Process.self_path()?, std.path.join(p.cov, CC_NAME))?
     let verdict_path = std.path.join(p.cov, "check.json")
     let skip = p.read_skipped()?

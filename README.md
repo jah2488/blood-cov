@@ -119,6 +119,8 @@ The report says whether a region ran, never how many times. In LCOV every count 
 
 ### JSON
 
+Shortened to one gap:
+
 ```json
 {"regions":44,"run":32,"percent":"72.7",
  "files":[{"path":"src/toy.blood","regions":44,"run":32,
@@ -132,7 +134,7 @@ Test files are left out of the numbers: `tests.blood`, `*_tests.blood` and `*_sp
 
 Two things are listed at the end of the report under "Not measured":
 
-- **Functions Blood refuses once they are marked.** This is rare: one function in an 11,645-region project. A bare `0.0` as a whole `if` branch can lose its type when a mark sits beside it, for example. Rewriting the function gives it another chance.
+- **Functions Blood refuses once they are marked.** This is rare: none in a 14,478-region project. It can happen when a mark sits beside a bare number that got its type from the other branch, as in `(if c { x } else { 0.0 }).abs()`. Giving the number a type (`0.0f32`) fixes that one. Rewriting a function gives it another chance, and so does a newer blood-cov that marks code differently.
 - **Files blood-cov can't parse**, usually because they use syntax newer than its parser.
 
 These are left out silently:
@@ -154,20 +156,21 @@ A call that always panics isn't seen as an early exit, so the code after it coun
 
 ## Speed
 
-Measured on an M4 Max. These are one to three runs each, so read them as rough:
+Measured on an M4 Max that was busy with other work. Each is the middle of three runs, so read them as rough:
 
 | | Plain | With coverage |
 | --- | --- | --- |
-| 38 tests, 1,756 regions, first run | 4.1 s | 5.3 s |
-| 318 tests, 11,645 regions, nothing changed | 10.5 s | 10.4 s |
-| Release build of a loop that only branches | 0.47 s | 0.60 s |
+| 63 tests, 7,403 regions, first run | 3.8 s | 4.5 s |
+| The same, nothing changed | 0.4 s | 0.7 s |
+| 391 tests, 14,478 regions, nothing changed | 11.9 s | 11.4 s |
+| Release build of a loop that only branches | 0.6 s | 0.9 s |
 
 The plain runs have Blood's cache of test results switched off, because coverage has to run every test. A normal `blood test` with nothing changed is faster than either.
 
 ## How it works
 
 1. **Copy.** blood-cov mirrors the project into `.blood-cov/work`, writing only files that changed so that Blood's caches stay warm.
-2. **Mark.** It parses each file and writes `std.u64.black_box(NUMBER)` at the start of every region. It never adds a line, so Blood's error messages still point at the right place. `a && b` becomes `a && (mark != 0 && (b))`, and an `if` without an `else` gains one.
+2. **Mark.** It parses each file and writes `std.u64.black_box(NUMBER)` at the start of every region. It never adds a line, so Blood's error messages still point at the right place. `a && b` becomes `a && (mark != 0 && (b))`, and an `if` without an `else` gains one. An index that branches, like `xs[if a { i } else { 0 }]`, is named with a `let` first so its numbers keep their type.
 3. **Build.** It runs your `blood` on the copy with `BLOOD_CC` set to blood-cov itself. Blood compiles each mark to one fixed line of LLVM IR. On its way to clang, blood-cov turns that line into a call that sets one byte in `.blood-cov/hits`, a file every running program maps into memory.
 4. **Report.** Each byte's position is a region's number, so the report is a lookup.
 
@@ -186,13 +189,19 @@ The parser in `syntax/` is Blood's own, copied from its source. A package can't 
 | `src/main.blood` | The commands, and standing in for clang |
 
 ```sh
-bin/check           # unit tests, the fixture on Blood 0.0.21 and 0.0.22, then blood-cov on itself
+bin/check           # everything, with the fixture on Blood 0.0.21 and 0.0.22
 bin/check 0.0.23    # the same on another version you have installed
 ```
 
-`bin/check` measures the project in `fixture/` and compares the report exactly, so it fails if a Blood release compiles marks differently. The fix for that is `BLACK_BOX` in `src/marks.blood`.
+It needs `jq` and `perl`, and takes 5 to 10 seconds once Blood's caches are warm. It runs these side by side:
 
-It also runs blood-cov on itself, and fails when less than 99.9% of its own regions ran. That leaves out the parser in `syntax/vendored/`, which Blood tests.
+- **The unit tests.**
+- **The project in `fixture/`**, comparing the report exactly, so it fails if a Blood release compiles marks differently. The fix for that is `BLACK_BOX` in `src/marks.blood`.
+- **Each way blood-cov can refuse**, such as a missing Blood or a source file that isn't UTF-8.
+
+Before that it runs the unit tests once with counters in, and the last two use a blood-cov that is counting itself. At the end, `bin/check` fails if less than 99.9% of blood-cov's own regions ran. That leaves out the parser in `syntax/vendored/`, which Blood tests.
+
+If you change where marks go, raise `MARKING` in `src/regions.blood`, so functions that were skipped before are tried again.
 
 When Blood gains new syntax, `bin/vendor-syntax PATH-TO-BLOOD-SOURCE` updates the parser.
 

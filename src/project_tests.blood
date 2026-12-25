@@ -17,14 +17,14 @@ test "a member pattern covers one folder level, or all of them with two stars" {
 /// A two-package workspace in which only `app` is a member.
 priv fn sample(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for d in ["app/src", "other/src", ".git"] { std.sys.Fs.make_dir_all(std.path.join(root, d))? }
-    std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace { members: [\"app\"] }")?
-    std.sys.write_text(std.path.join(root, "app/package.blood"), "Package { name: \"app\" }")?
-    std.sys.write_text(std.path.join(root, "app/src/a.blood"), "fn f() -> u64 { 1 }\n")?
-    std.sys.write_text(std.path.join(root, "app/src/a_tests.blood"), "test \"f\" { assert f() == 1 }\n")?
-    std.sys.write_text(std.path.join(root, "app/data.txt"), "data")?
-    std.sys.write_text(std.path.join(root, "other/package.blood"), "Package { name: \"other\" }")?
-    std.sys.write_text(std.path.join(root, "other/src/b.blood"), "fn g() -> u64 { 1 }\n")?
-    std.sys.write_text(std.path.join(root, ".git/config"), "")?
+    write_scratch(std.path.join(root, "workspace.blood"), "Workspace { members: [\"app\"] }")?
+    write_scratch(std.path.join(root, "app/package.blood"), "Package { name: \"app\" }")?
+    write_scratch(std.path.join(root, "app/src/a.blood"), "fn f() -> u64 { 1 }\n")?
+    write_scratch(std.path.join(root, "app/src/a_tests.blood"), "test \"f\" { assert f() == 1 }\n")?
+    write_scratch(std.path.join(root, "app/data.txt"), "data")?
+    write_scratch(std.path.join(root, "other/package.blood"), "Package { name: \"other\" }")?
+    write_scratch(std.path.join(root, "other/src/b.blood"), "fn g() -> u64 { 1 }\n")?
+    write_scratch(std.path.join(root, ".git/config"), "")?
 }
 
 test "the copy holds marked members, untouched everything else, and no dot-folders" {
@@ -62,13 +62,13 @@ test "only a change to Blood source makes old hits stale" {
         let p = Project.find(root)?
         p.sync(p.plan([])?)?
         assert hits_survive(p)?
-        std.sys.write_text(std.path.join(root, "app/data.txt"), "atad")?
+        write_scratch(std.path.join(root, "app/data.txt"), "atad")?
         assert hits_survive(p)?
         assert std.sys.Fs.read_text(std.path.join(p.work(), "app/data.txt"))? == "atad"
         std.sys.Fs.remove(std.path.join(root, "app/data.txt"))?
         assert hits_survive(p)?
         assert !std.sys.Fs.exists(std.path.join(p.work(), "app/data.txt"))?
-        std.sys.write_text(std.path.join(root, "app/src/a.blood"), "fn f() -> u64 { 2 }\n")?
+        write_scratch(std.path.join(root, "app/src/a.blood"), "fn f() -> u64 { 2 }\n")?
         assert !hits_survive(p)?
         std.sys.Fs.remove(std.path.join(root, "other/src/b.blood"))?
         assert !hits_survive(p)?
@@ -111,8 +111,8 @@ test "a package on its own is a project, up to the first workspace" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.path.resolve(tmp.path())?
         std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
-        std.sys.write_text(std.path.join(root, "package.blood"), "Package { name: \"a\" }")?
-        std.sys.write_text(std.path.join(root, "src/a.blood"), "fn f() {}\n")?
+        write_scratch(std.path.join(root, "package.blood"), "Package { name: \"a\" }")?
+        write_scratch(std.path.join(root, "src/a.blood"), "fn f() {}\n")?
         let p = Project.find(std.path.join(root, "src"))?
         assert p.root == root
         assert [s.path.clone() for s in p.plan([])?.sources] == ["src/a.blood"]
@@ -125,8 +125,8 @@ test "files that can't be measured are copied as they are, and those in a member
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.path.resolve(tmp.path())?
         sample(root)?
-        std.sys.write_text(std.path.join(root, "loose.blood"), "fn l() {}\n")?
-        std.sys.write_text(std.path.join(root, "app/src/odd.blood"), "fn ) {\n")?
+        write_scratch(std.path.join(root, "loose.blood"), "fn l() {}\n")?
+        write_scratch(std.path.join(root, "app/src/odd.blood"), "fn ) {\n")?
         let p = Project.find(root)?
         let skip: Vec<str> = ["app/src/a.blood ${as_written("f", "{ 1 }")}"]
         let plan = p.plan(skip)?
@@ -145,7 +145,7 @@ test "links point where the originals did, and go when they go" {
         let root = std.path.join(top, "project")
         std.sys.Fs.make_dir_all(root)?
         sample(root)?
-        std.sys.write_text(std.path.join(top, "outside.txt"), "out")?
+        write_scratch(std.path.join(top, "outside.txt"), "out")?
         std.sys.Fs.symlink("data.txt", std.path.join(root, "app/near"))?
         std.sys.Fs.symlink("../../outside.txt", std.path.join(root, "app/far"))?
         std.sys.Fs.symlink("/dev/null", std.path.join(root, "app/fixed"))?
@@ -190,5 +190,27 @@ test "the functions to skip are remembered" {
         assert p.read_skipped()? == []
         p.write_skipped(["a f 1", "b g 2"])?
         assert p.read_skipped()? == ["a f 1", "b g 2"]
+    }
+}
+
+test "a file that used to be a link doesn't write through it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = std.path.resolve(tmp.path())?
+        let root = std.path.join(top, "project")
+        std.sys.Fs.make_dir_all(root)?
+        sample(root)?
+        let outside = std.path.join(top, "outside.blood")
+        write_scratch(outside, "fn out() {}\n")?
+        let at = std.path.join(root, "app/src/b.blood")
+        std.sys.Fs.symlink(outside, at)?
+        let p = Project.find(root)?
+        p.sync(p.plan([])?)?
+        std.sys.Fs.remove(at)?
+        write_scratch(at, "fn b() {}\n")?
+        p.sync(p.plan([])?)?
+        assert std.sys.Fs.read_text(outside)? == "fn out() {}\n"
+        assert std.sys.Fs.read_text(std.path.join(p.work(), "app/src/b.blood"))?.contains("black_box")
     }
 }

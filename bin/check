@@ -14,118 +14,152 @@ blood="${BLOOD:-$HOME/.blood/bin/blood}"
 tmp="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 
-cd "$root"
-"$blood" test
-"$blood" build -o "$tmp/plain" >/dev/null
-# From here on the blood-cov being checked is one built with counters in, so what follows counts too.
-"$tmp/plain" --blood "$blood" test >/dev/null
-"$tmp/plain" --blood "$blood" build -o "$tmp/blood-cov" >/dev/null
-
 cov() { "$tmp/blood-cov" --blood "$blood" "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-for version; do
-    # Outside this workspace, or blood-cov would measure itself.
-    project="$tmp/$version"
-    cp -R "$root/fixture" "$project"
-    cd "$project"
-    sed -i '' "s/toolchain: \"[^\"]*\"/toolchain: \"$version\"/" package.blood
-    expect() { diff "$root/fixture/$1" "$2" || fail "$version: $3"; }
-
-    cov test > tested.txt
-    sed 1d tested.txt > said.txt
-    expect after-test.txt said.txt "blood-cov test"
-
-    # A program built once counts when it is started by itself. This one exits 3.
-    cov build -o app >/dev/null
-    code=0; ./app || code=$?
-    [ $code = 3 ] || fail "$version: the built program exited $code, not 3"
-    cov report > said.txt
-    expect after-run.txt said.txt "a built program"
-
-    # Its exit code has to come through.
-    cov test >/dev/null
-    code=0; cov run > said.txt || code=$?
-    [ $code = 3 ] || fail "$version: run exited $code, not 3"
-    expect after-run.txt said.txt "blood-cov run"
-
-    if cov --fail-under 90 report >/dev/null 2>&1; then fail "$version: 90% should not pass"; fi
-    cov --fail-under 50 report >/dev/null || fail "$version: 50% should pass"
-    echo "ok: $version"
-done
+# A copy of the fixture for one check to work in, so they can all run at once. It has to be outside
+# this workspace, or blood-cov would measure itself.
+fresh() { cp -R "$root/fixture" "$tmp/$1"; cd "$tmp/$1"; }
 
 # says CODE WORDS COMMAND...: the command exits with CODE and has WORDS in what it prints.
 says() {
     want=$1 words=$2; shift 2
-    code=0; "$@" > "$tmp/said" 2>&1 < /dev/null || code=$?
-    [ $code = "$want" ] || { cat "$tmp/said" >&2; fail "exited $code, not $want: $*"; }
-    grep -qF -- "$words" "$tmp/said" || { cat "$tmp/said" >&2; fail "didn't say \"$words\": $*"; }
+    code=0; said=$("$@" 2>&1 < /dev/null) || code=$?
+    [ $code = "$want" ] || { echo "$said" >&2; fail "exited $code, not $want: $*"; }
+    case "$said" in *"$words"*) ;; *) echo "$said" >&2; fail "didn't say \"$words\": $*" ;; esac
 }
 
-# A project of its own for each of these, in a folder with that name.
-fresh() { cp -R "$root/fixture" "$tmp/$1"; cd "$tmp/$1"; }
+unit_tests() { cd "$root"; "$blood" test; }
 
-fresh asked-wrongly
-says 2 "expected test, run, build or report" cov
-says 2 "expected test, run, build or report" cov tset
-says 2 "report takes no arguments" cov report src
-says 2 "build runs nothing to report on" cov --fail-under 5 build
-says 2 "build runs nothing to report on" cov --lcov out.lcov build
-says 2 "nothing recorded yet" cov report
-says 2 "blood-cov: /no/blood" "$tmp/blood-cov" --blood /no/blood test
-cd "$tmp"
-says 2 "no Blood package or workspace here or above" cov test
+# The fixture, on Blood version $1, in a folder with that in its name.
+fresh_on() {
+    fresh "$2-$1"
+    sed -i '' "s/toolchain: \"[^\"]*\"/toolchain: \"$1\"/" package.blood
+}
+expect() { diff "$root/fixture/$1" "$2" || fail "$3"; }
 
-fresh outputs
-mkfifo pipe
-cov --json --lcov out.lcov test > out.json 2>/dev/null
-[ "$(jq -r .regions out.json)" = 44 ] || fail "--json printed something else beside the JSON"
-grep -q "^SF:$tmp/outputs/src/toy.blood" out.lcov || fail "--lcov wrote no file paths"
-[ ! -e .blood-cov/work/pipe ] || fail "a pipe was copied"
-echo "// changed" >> src/toy.blood
-says 2 "the source changed since the last run" cov report
+# A program built once counts when it is started by itself. This one exits 3.
+tested_then_built() {
+    fresh_on "$1" built
+    cov test > tested.txt
+    sed 1d tested.txt > said.txt
+    expect after-test.txt said.txt "$1: blood-cov test"
 
-fresh refused-source
-echo 'pub fn wrong() -> u64 { "text" }' >> src/toy.blood
-says 2 "src/toy.blood" cov test
-printf '// \377\n' > src/toy.blood
-says 2 "isn't UTF-8" cov test
+    cov build -o app >/dev/null
+    code=0; ./app || code=$?
+    [ $code = 3 ] || fail "$1: the built program exited $code, not 3"
+    cov report > said.txt
+    expect after-run.txt said.txt "$1: a built program"
+
+    if cov --fail-under 90 report >/dev/null 2>&1; then fail "$1: 90% should not pass"; fi
+    cov --fail-under 50 report >/dev/null || fail "$1: 50% should pass"
+    echo "ok: $1, tested and built"
+}
+
+# The program's exit code has to come through.
+tested_then_run() {
+    fresh_on "$1" run
+    cov test >/dev/null
+    code=0; cov run > said.txt || code=$?
+    [ $code = 3 ] || fail "$1: run exited $code, not 3"
+    expect after-run.txt said.txt "$1: blood-cov run"
+    echo "ok: $1, tested and run"
+}
+
+asked_wrongly() {
+    fresh asked-wrongly
+    says 2 "expected test, run, build or report" cov
+    says 2 "expected test, run, build or report" cov tset
+    says 2 "report takes no arguments" cov report src
+    says 2 "build runs nothing to report on" cov --fail-under 5 build
+    says 2 "build runs nothing to report on" cov --lcov out.lcov build
+    says 2 "nothing recorded yet" cov report
+    says 2 "blood-cov: /no/blood" "$tmp/blood-cov" --blood /no/blood test
+    cd "$tmp"
+    says 2 "no Blood package or workspace here or above" cov test
+}
+
+outputs() {
+    fresh outputs
+    mkfifo pipe
+    cov --json --lcov out.lcov test > out.json 2>/dev/null
+    [ "$(jq -r .regions out.json)" = 44 ] || fail "--json printed something else beside the JSON"
+    grep -q "^SF:$tmp/outputs/src/toy.blood" out.lcov || fail "--lcov wrote no file paths"
+    [ ! -e .blood-cov/work/pipe ] || fail "a pipe was copied"
+    echo "// changed" >> src/toy.blood
+    says 2 "the source changed since the last run" cov report
+}
+
+refused_source() {
+    fresh refused-source
+    echo 'pub fn wrong() -> u64 { "text" }' >> src/toy.blood
+    says 2 "src/toy.blood" cov test
+    printf '// \377\n' > src/toy.blood
+    says 2 "isn't UTF-8" cov test
+}
 
 # Bloods that answer in ways the real one seldom does.
-fresh odd-bloods
-printf '#!/bin/sh\necho hello\n' > junk
-printf '#!/bin/sh\necho "{\\"ok\\": true}"\n' > idle
-printf '#!/bin/sh\nkill -9 $$\n' > killed
-cat > picky <<EOF
+odd_bloods() {
+    fresh odd-bloods
+    printf '#!/bin/sh\necho hello\n' > junk
+    printf '#!/bin/sh\necho "{\\"ok\\": true}"\n' > idle
+    printf '#!/bin/sh\nkill -9 $$\n' > killed
+    cat > picky <<EOF
 #!/bin/sh
 case "\$*" in *check) [ -e "$PWD/asked" ] || { touch "$PWD/asked"; echo '{"ok": false, "diagnostics": ["no at src/toy.blood:58:1"]}'; exit 1; } ;; esac
 exec "$blood" "\$@"
 EOF
-chmod +x junk idle killed picky
-says 2 "blood check gave no verdict: hello" "$tmp/blood-cov" --blood "$PWD/junk" test
-says 0 "nearest doesn't compile with marks in it" "$tmp/blood-cov" --blood "$PWD/picky" test
-says 0 "nothing was counted" "$tmp/blood-cov" --blood "$PWD/idle" test
-says 137 "regions ran" "$tmp/blood-cov" --blood "$PWD/killed" test
+    chmod +x junk idle killed picky
+    says 2 "blood check gave no verdict: hello" "$tmp/blood-cov" --blood "$PWD/junk" test
+    says 0 "nearest doesn't compile with marks in it" "$tmp/blood-cov" --blood "$PWD/picky" test
+    says 0 "nothing was counted" "$tmp/blood-cov" --blood "$PWD/idle" test
+    says 137 "regions ran" "$tmp/blood-cov" --blood "$PWD/killed" test
+}
 
 # Without --blood it looks on PATH, then where Blood's installer puts it.
-fresh finding-blood
-mkdir -p home/.blood/bin on-path
-printf '#!/bin/sh\necho "{\\"ok\\": true}"; echo "from $0" >&2\n' > on-path/blood
-chmod +x on-path/blood; cp on-path/blood home/.blood/bin/blood
-says 0 "from $PWD/on-path/blood" env PATH="$PWD/on-path:/usr/bin:/bin" "$tmp/blood-cov" test
-says 0 "from $PWD/home/.blood/bin/blood" env PATH=/usr/bin:/bin HOME="$PWD/home" "$tmp/blood-cov" test
-says 2 ".blood/bin/blood" env -u HOME PATH=/usr/bin:/bin "$tmp/blood-cov" test
+finding_blood() {
+    fresh finding-blood
+    mkdir -p home/.blood/bin on-path
+    printf '#!/bin/sh\necho "{\\"ok\\": true}"; echo "from $0" >&2\n' > on-path/blood
+    chmod +x on-path/blood; cp on-path/blood home/.blood/bin/blood
+    says 0 "from $PWD/on-path/blood" env PATH="$PWD/on-path:/usr/bin:/bin" "$tmp/blood-cov" test
+    says 0 "from $PWD/home/.blood/bin/blood" env PATH=/usr/bin:/bin HOME="$PWD/home" "$tmp/blood-cov" test
+    says 2 ".blood/bin/blood" env -u HOME PATH=/usr/bin:/bin "$tmp/blood-cov" test
 
-# Standing in for clang.
-cc="$PWD/.blood-cov/blood-cov-cc"
-printf '\377' > odd.ll
-says 0 "clang" env -u BLOOD_COV_CC "$cc" --version
-says 1 "blood-cov: /no/cc" env BLOOD_COV_CC=/no/cc "$cc" --version
-says 1 "expected LLVM IR as text" "$cc" odd.ll
+    # Standing in for clang.
+    cc="$PWD/.blood-cov/blood-cov-cc"
+    printf '\377' > odd.ll
+    says 0 "clang" env -u BLOOD_COV_CC "$cc" --version
+    says 1 "blood-cov: /no/cc" env BLOOD_COV_CC=/no/cc "$cc" --version
+    says 1 "expected LLVM IR as text" "$cc" odd.ll
 
-# Started with no name at all, or with one that isn't text.
-says 2 "expected test" perl -e 'exec { $ARGV[0] } () or die' "$tmp/blood-cov"
-says 2 "expected test" perl -e 'exec { $ARGV[0] } "\xff" or die' "$tmp/blood-cov"
+    # Started with no name at all, or with one that isn't text.
+    says 2 "expected test" perl -e 'exec { $ARGV[0] } () or die' "$tmp/blood-cov"
+    says 2 "expected test" perl -e 'exec { $ARGV[0] } "\xff" or die' "$tmp/blood-cov"
+}
+
+cd "$root"
+"$blood" build --dev -o "$tmp/plain" >/dev/null
+# What gets checked is a blood-cov built with counters in, so that everything below counts too.
+# --dev because every edit compiles all of it again: Blood sees the new blood-cov as a new compiler.
+"$tmp/plain" --blood "$blood" test >/dev/null
+"$tmp/plain" --blood "$blood" build --dev -o "$tmp/blood-cov" >/dev/null
+
+# Start every check at once, then show what each said, in this order.
+versions=$*
+set -- unit_tests
+for v in $versions; do set -- "$@" "tested_then_built $v" "tested_then_run $v"; done
+set -- "$@" asked_wrongly outputs refused_source odd_bloods finding_blood
+for job; do
+    ( set -eu; $job ) > "$tmp/$job.said" 2>&1 &
+    echo "$! $job" >> "$tmp/jobs"
+done
+failed=
+while read -r pid job; do
+    wait "$pid" || { failed=1; echo "FAIL: $job" >&2; }
+    cat "$tmp/$job.said"
+done < "$tmp/jobs"
+[ -z "$failed" ] || exit 1
 echo "ok: each way it can refuse"
 
 # blood-cov on itself. The parser in syntax/vendored is Blood's, and Blood tests it.
