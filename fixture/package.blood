@@ -1,1 +1,1 @@
-Package { name: "toy", src: "src", entry: "toy.main", toolchain: "0.0.22" }
+Package { name: "toy", src: "src", entry: "toy.main", toolchain: "0.0.28" }

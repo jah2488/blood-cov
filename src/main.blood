@@ -59,9 +59,47 @@ priv fn exit_code(e: std.sys.Exit) -> u8 {
     }
 }
 
-/// Blood's environment for a marked build. The caches are the copy's own: Blood files objects under
-/// clang's version, which the stand-in repeats, so sharing them would mix marked and plain code.
-priv fn build_env(p: Project) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+/// The nearest folder at or above `start` that is a git checkout.
+priv fn checkout(start: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = start.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, ".git"))? { return .Some(dir) }
+        dir = std.path.parent(dir) ?? return .None
+    }
+}
+
+/// Whether `path`, which need not exist yet, is inside the checkout at `root`, links followed.
+priv fn is_inside(path: str, root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = path.clone()
+    while !std.sys.Fs.exists(there)? { there = std.path.normalize(std.path.join(there, "..")) }
+    "${std.sys.Fs.resolve(there)?}/".starts_with("${std.sys.Fs.resolve(root)?}/")
+}
+
+/// The user's cache folder. A path that isn't absolute doesn't count, as in Blood.
+priv fn user_cache() -> Option<str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if std.path.is_abs(xdg) { return .Some(xdg) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.path.is_abs(home) { .Some(std.path.join(home, ".cache")) } else { .None }
+}
+
+/// Where this project's marked objects go, or `off` for nowhere. Blood refuses a cache it is told to
+/// use that is inside the project's git checkout, so they can't go in `.blood-cov/`, and a checkout
+/// that holds the user's cache folder gets none. Each project has its own, because an object names
+/// the hits file it counts into.
+priv fn object_cache(p: Project, recipe: u64) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let caches = user_cache() ?? return "off"
+    let own = std.path.join(caches, "blood-cov/${std.hash.fnv1a(std.bytes.of_str(p.cov))}")
+    if checkout(p.root)? is .Some(root) && is_inside(own, root)? { return "off" }
+    "$own/objects-$recipe"
+}
+
+/// Blood's environment for a marked build. The object cache is blood-cov's own: Blood files objects
+/// under clang's version, which the stand-in repeats, so sharing would mix marked and plain code.
+priv fn build_env(p: Project) -> std.sys.EnvMap
+    needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
     let env = std.sys.Env.snapshot().unset("BLOOD_DB").unset("BLOOD_DAEMON").unset("BLOOD_TEST_VM")
     let cc = std.sys.Env.var_non_empty("BLOOD_CC") ?? "clang"
     let recipe = std.hash.fnv1a(std.bytes.of_str(counter("", "")))
@@ -72,7 +110,7 @@ priv fn build_env(p: Project) -> std.sys.EnvMap needs { std.sys.Env } fails { st
         .set("BLOOD_RELEASE_CC", "clang")?
         .set("BLOOD_DEV_BACKEND", "llvm")?
         .set("BLOOD_NO_VERDICT_CACHE", "1")?
-        .set("BLOOD_OBJ_CACHE", std.path.join(p.cov, "objects-$recipe"))?
+        .set("BLOOD_OBJ_CACHE", object_cache(p, recipe)?)?
 }
 
 /// `blood build -o app` should leave `app` where it was asked for, not in the copy.
@@ -107,7 +145,7 @@ pub fn refused(plan: Plan, diagnostics: Vec<str>) -> Vec<str> {
 
 /// Run `bin` on the copy, from folder `dir` of it.
 priv fn blood(bin: str, p: Project, dir: str, args: Vec<str>, stdout: std.sys.Stream) -> u8
-    needs { std.sys.Env, std.sys.Process }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed }
 {
     let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(bin))]

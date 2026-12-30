@@ -5,7 +5,6 @@
 ///     hits           one byte per region; there only while it matches `work/`
 ///     skipped        functions Blood refused with marks in them
 ///     blood-cov-cc   this program, under the name Blood runs as its C compiler
-///     objects-*/     what Blood compiled
 namespace blood_cov
 
 pub struct Problem { pub message: str }

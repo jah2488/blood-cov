@@ -1,6 +1,6 @@
 namespace blood_cov
 
-/// The line Blood 0.0.21 and 0.0.22 compile `std.u64.black_box` of a constant to.
+/// The line Blood 0.0.28 compiles `std.u64.black_box` of a constant to.
 priv fn black_box(signed: str) -> str { "  %r_1 = call i64 asm sideeffect \"\", \"=r,0,~{memory}\"(i64 $signed)\n" }
 
 /// `MARK + id` as LLVM prints it.

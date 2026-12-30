@@ -34,7 +34,7 @@ No test makes `small` fail, passes `true` as the first argument of `both`, or gi
 
 ## Install
 
-You need Blood 0.0.21 or 0.0.22, and clang. blood-cov itself builds with 0.0.22 (`blood toolchain install 0.0.22`).
+You need Blood 0.0.28 and clang (`blood toolchain install 0.0.28`).
 
 ```sh
 git clone https://github.com/jah2488/blood-cov.git
@@ -151,7 +151,7 @@ A call that always panics isn't seen as an early exit, so the code after it coun
 
 - **Tests and programs run in a copy of your project.** With `blood-cov test` and `run`, files saved by a relative path land in that copy and get cleaned up later. Update snapshots with plain `blood test --update`. To keep what a program saves, use `blood-cov build` and start it yourself.
 - **Editing Blood source starts the count over**, since the old counts no longer match the lines. Rebuild your programs too. One built before the edit would count against the wrong lines.
-- **`.blood-cov/` gets big.** It holds its own build caches, and reached 2.4 GB on a 13-package project after a dozen runs. You can delete it at any time. It ignores itself in git.
+- **The build cache gets big.** It lives in `~/.cache/blood-cov/` (or `$XDG_CACHE_HOME/blood-cov/`), with one folder for each project, and reached 2.4 GB on a 13-package project after a dozen runs. If that folder is inside the same git checkout as your project, for example because your home folder is a repository, objects are not cached. You can delete it and `.blood-cov/` at any time. `.blood-cov/` ignores itself in git.
 - **"Nothing was counted"** after your tests ran means this version of Blood compiles the marks in a way blood-cov doesn't recognise. Please open an issue with your `blood --version`.
 
 ## Speed
@@ -189,8 +189,8 @@ The parser in `syntax/` is Blood's own, copied from its source. A package can't 
 | `src/main.blood` | The commands, and standing in for clang |
 
 ```sh
-bin/check           # everything, with the fixture on Blood 0.0.21 and 0.0.22
-bin/check 0.0.23    # the same on another version you have installed
+bin/check           # everything, with the fixture on Blood 0.0.28
+bin/check 0.0.29    # the same on another version you have installed
 ```
 
 It needs `jq` and `perl`, and takes 5 to 10 seconds once Blood's caches are warm. It runs these side by side:

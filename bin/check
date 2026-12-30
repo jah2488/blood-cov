@@ -2,24 +2,25 @@
 # Everything that must pass before a change lands: the unit tests, blood-cov on a real project, each
 # way it can refuse, and blood-cov on itself.
 #
-#   bin/check [BLOOD-VERSION...]     default: 0.0.21 0.0.22
+#   bin/check [BLOOD-VERSION...]     default: 0.0.28
 #
 # Run it with a new version when Blood releases one. If that Blood compiles marks differently, the
-# report comes out different and this fails. Install the version first: blood toolchain install 0.0.23
+# report comes out different and this fails. Install the version first: blood toolchain install 0.0.29
 set -eu
 
-[ $# -gt 0 ] || set -- 0.0.21 0.0.22
+[ $# -gt 0 ] || set -- 0.0.28
 root="$(cd "$(dirname "$0")/.." && pwd)"
 blood="${BLOOD:-$HOME/.blood/bin/blood}"
 tmp="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 
-cov() { "$tmp/blood-cov" --blood "$blood" "$@"; }
+# The fixtures' compiled objects go with the rest of the temporary files.
+cov() { XDG_CACHE_HOME="$tmp/cache" "$tmp/blood-cov" --blood "$blood" "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # A copy of the fixture for one check to work in, so they can all run at once. It has to be outside
-# this workspace, or blood-cov would measure itself.
-fresh() { cp -R "$root/fixture" "$tmp/$1"; cd "$tmp/$1"; }
+# this workspace, or blood-cov would measure itself. It is a git checkout, as most projects are.
+fresh() { cp -R "$root/fixture" "$tmp/$1"; cd "$tmp/$1"; git init -q; }
 
 # says CODE WORDS COMMAND...: the command exits with CODE and has WORDS in what it prints.
 says() {
@@ -101,6 +102,8 @@ refused_source() {
 # Bloods that answer in ways the real one seldom does.
 odd_bloods() {
     fresh odd-bloods
+    # `picky` runs the real Blood, which would otherwise cache under the real home.
+    export XDG_CACHE_HOME="$tmp/cache"
     printf '#!/bin/sh\necho hello\n' > junk
     printf '#!/bin/sh\necho "{\\"ok\\": true}"\n' > idle
     printf '#!/bin/sh\nkill -9 $$\n' > killed
@@ -114,6 +117,29 @@ EOF
     says 0 "nearest doesn't compile with marks in it" "$tmp/blood-cov" --blood "$PWD/picky" test
     says 0 "nothing was counted" "$tmp/blood-cov" --blood "$PWD/idle" test
     says 137 "regions ran" "$tmp/blood-cov" --blood "$PWD/killed" test
+}
+
+# Where the marked objects go, as told to a Blood that only says what it was told.
+object_caches() {
+    fresh object-caches
+    printf '#!/bin/sh\necho "{\\"ok\\": true}"; echo "cache=$BLOOD_OBJ_CACHE" >&2\n' > tells
+    chmod +x tells
+    told() { want=$1; shift; says 0 "cache=$want" env -u XDG_CACHE_HOME "$@" "$tmp/blood-cov" --blood "$PWD/tells" test; }
+
+    told "$tmp/home/.cache/blood-cov/" HOME="$tmp/home"
+    told "$tmp/cache/blood-cov/" HOME="$PWD" XDG_CACHE_HOME="$tmp/cache"
+    told "$tmp/home/.cache/blood-cov/" HOME="$tmp/home" XDG_CACHE_HOME=relative
+    told off HOME=
+    told off -u HOME
+    # The home folder is in the project's checkout, directly or through a link.
+    told off HOME="$PWD/home"
+    ln -s "$PWD" "$tmp/link-in"
+    told off HOME="$tmp/link-in"
+    # A missing folder at the very top still ends the search.
+    told /no-such-cache/blood-cov/ XDG_CACHE_HOME=/no-such-cache
+    # With no checkout, the same folder is fine.
+    rm -rf .git
+    told "$PWD/home/.cache/blood-cov/" HOME="$PWD/home"
 }
 
 # Without --blood it looks on PATH, then where Blood's installer puts it.
@@ -149,7 +175,7 @@ cd "$root"
 versions=$*
 set -- unit_tests
 for v in $versions; do set -- "$@" "tested_then_built $v" "tested_then_run $v"; done
-set -- "$@" asked_wrongly outputs refused_source odd_bloods finding_blood
+set -- "$@" asked_wrongly outputs refused_source odd_bloods object_caches finding_blood
 for job; do
     ( set -eu; $job ) > "$tmp/$job.said" 2>&1 &
     echo "$! $job" >> "$tmp/jobs"
