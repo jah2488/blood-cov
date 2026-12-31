@@ -214,3 +214,79 @@ test "a file that used to be a link doesn't write through it" {
         assert std.sys.Fs.read_text(std.path.join(p.work(), "app/src/b.blood"))?.contains("black_box")
     }
 }
+
+test "links planted in the copy are never written or deleted through" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = std.path.resolve(tmp.path())?
+        let root = std.path.join(top, "project")
+        let outside = std.path.join(top, "outside")
+        for d in [root.clone(), outside.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let precious = std.path.join(outside, "precious")
+        write_scratch(precious, "keep")?
+        sample(root)?
+        let p = Project.find(root)?
+        let app = std.path.join(p.work(), "app")
+        for at in [p.work(), app.clone(), std.path.join(app, "data.txt"), std.path.join(app, "data.txt.blood-cov-new")] {
+            std.sys.Fs.make_dir_all(std.path.parent(at)?)?
+            if (try std.sys.Fs.lstat(at)) is .Ok(_) { remove_tree(at)? }
+            std.sys.Fs.symlink(if at.ends_with("app") || at == p.work() { outside.clone() } else { precious.clone() }, at)?
+            p.guard()?
+            p.sync(p.plan([])?)?
+            assert std.sys.Fs.read_text(precious)? == "keep"
+            assert std.sys.Fs.list(outside)?.len() == 1
+            assert std.sys.Fs.read_text(std.path.join(app, "data.txt"))? == "data"
+        }
+        let scratch = std.path.join(top, "scratch")
+        std.sys.Fs.symlink(precious, "$scratch.blood-cov-new")?
+        write_scratch(scratch, "new")?
+        assert std.sys.Fs.read_text(precious)? == "keep"
+        for name in ["hits", "skipped", "check.json"] {
+            let at = std.path.join(p.cov, name)
+            if (try std.sys.Fs.lstat(at)) is .Ok(_) { remove_tree(at)? }
+            std.sys.Fs.symlink(precious, at)?
+            p.guard()?
+            assert (try std.sys.Fs.lstat(at)) is .Err(_)
+        }
+        remove_tree(p.cov)?
+        std.sys.Fs.symlink(outside, p.cov)?
+        let allowed = try { p.guard()?; true } catch { std.sys.IoError { .. } => false, Problem { .. } => false }
+        assert !allowed
+        assert std.sys.Fs.read_text(precious)? == "keep"
+    }
+}
+
+test "a link that becomes a real folder or file, and back, leaves its target alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = std.path.resolve(tmp.path())?
+        let root = std.path.join(top, "project")
+        let shared = std.path.join(top, "shared")
+        for d in [root.clone(), shared.clone()] { std.sys.Fs.make_dir_all(d)? }
+        sample(root)?
+        write_scratch(std.path.join(shared, "f"), "theirs")?
+        let dir = std.path.join(root, "app/linked")
+        let file = std.path.join(root, "app/one")
+        std.sys.Fs.symlink(shared, dir)?
+        std.sys.Fs.symlink(std.path.join(shared, "f"), file)?
+        let p = Project.find(root)?
+        p.sync(p.plan([])?)?
+
+        for at in [dir.clone(), file.clone()] { std.sys.Fs.remove(at)? }
+        std.sys.Fs.make_dir_all(dir)?
+        write_scratch(std.path.join(dir, "f"), "mine")?
+        write_scratch(file, "mine")?
+        p.sync(p.plan([])?)?
+        assert std.sys.Fs.read_text(std.path.join(shared, "f"))? == "theirs"
+        assert std.sys.Fs.read_text(std.path.join(p.work(), "app/linked/f"))? == "mine"
+        assert std.sys.Fs.read_text(std.path.join(p.work(), "app/one"))? == "mine"
+
+        remove_tree(dir)?
+        std.sys.Fs.symlink(shared, dir)?
+        p.sync(p.plan([])?)?
+        assert std.sys.Fs.read_link(std.path.join(p.work(), "app/linked"))? == shared
+        assert std.sys.Fs.read_text(std.path.join(shared, "f"))? == "theirs"
+    }
+}

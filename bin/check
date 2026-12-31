@@ -57,6 +57,37 @@ tested_then_built() {
     echo "ok: $1, tested and built"
 }
 
+# A built program writes only into a whole hits file of its own: not through a link, and not into
+# one that is too short. It runs on either way.
+untrusted_hits() {
+    fresh untrusted-hits
+    cov build -o app >/dev/null
+    mv .blood-cov/hits whole
+    head -c 4194304 /dev/zero > other
+    cp other untouched
+    ln -s "$PWD/other" .blood-cov/hits
+    code=0; ./app || code=$?
+    [ $code = 3 ] || fail "with a linked hits file, the program exited $code, not 3"
+    cmp -s other untouched || fail "the program wrote through a link"
+    rm .blood-cov/hits; : > .blood-cov/hits
+    code=0; ./app || code=$?
+    [ $code = 3 ] || fail "with a short hits file, the program exited $code, not 3"
+}
+
+# A repository can ship its own .blood-cov, with links in it.
+hostile_repo() {
+    fresh hostile-repo
+    mkdir elsewhere; echo keep > elsewhere/file
+    ln -s "$PWD/elsewhere" .blood-cov
+    says 2 "is not a folder" cov test
+    rm .blood-cov; mkdir .blood-cov
+    ln -s "$PWD/elsewhere" .blood-cov/work
+    ln -s "$PWD/elsewhere/file" .blood-cov/hits
+    says 2 "nothing recorded yet" cov report
+    cov test >/dev/null
+    [ "$(cat elsewhere/file)" = keep ] && [ "$(ls -A elsewhere)" = file ] || fail "wrote outside the project"
+}
+
 # The program's exit code has to come through.
 tested_then_run() {
     fresh_on "$1" run
@@ -85,7 +116,7 @@ outputs() {
     mkfifo pipe
     cov --json --lcov out.lcov test > out.json 2>/dev/null
     [ "$(jq -r .regions out.json)" = 44 ] || fail "--json printed something else beside the JSON"
-    grep -q "^SF:$tmp/outputs/src/toy.blood" out.lcov || fail "--lcov wrote no file paths"
+    grep -qx "SF:src/toy.blood" out.lcov || fail "--lcov wrote no file paths"
     [ ! -e .blood-cov/work/pipe ] || fail "a pipe was copied"
     echo "// changed" >> src/toy.blood
     says 2 "the source changed since the last run" cov report
@@ -175,7 +206,7 @@ cd "$root"
 versions=$*
 set -- unit_tests
 for v in $versions; do set -- "$@" "tested_then_built $v" "tested_then_run $v"; done
-set -- "$@" asked_wrongly outputs refused_source odd_bloods object_caches finding_blood
+set -- "$@" untrusted_hits hostile_repo asked_wrongly outputs refused_source odd_bloods object_caches finding_blood
 for job; do
     ( set -eu; $job ) > "$tmp/$job.said" 2>&1 &
     echo "$! $job" >> "$tmp/jobs"

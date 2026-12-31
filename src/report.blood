@@ -139,14 +139,14 @@ priv fn first_code(text: str, from: u64) -> Option<u64> {
     .None
 }
 
-/// The LCOV tracefile, with absolute paths so any viewer finds the source. Hits are 1 or 0: marks
+/// The LCOV tracefile, with paths from the project root, so it doesn't say where the project is. Hits are 1 or 0: marks
 /// record that a region ran, not how often.
-pub fn lcov(plan: Plan, hits: Vec<u8>, root: str) -> str {
+pub fn lcov(plan: Plan, hits: Vec<u8>) -> str {
     let out = std.bytes.Bytes.new()
     for s in plan.sources {
         if s.regions.len() == 0 { continue }
         let starts = line_starts(s.text)
-        out.push_str("TN:\nSF:${std.path.join(root, s.path)}\n")
+        out.push_str("TN:\nSF:${s.path}\n")
         let functions: u64 = 0
         let functions_run: u64 = 0
         let branches: u64 = 0

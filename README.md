@@ -60,7 +60,7 @@ Options go before the command. Everything after the command goes to `blood`.
 | Option | What it does |
 | --- | --- |
 | `--fail-under PERCENT` | Exits 1 if less than this share of regions ran |
-| `--lcov FILE` | Also writes an LCOV tracefile |
+| `--lcov FILE` | Also writes an LCOV tracefile, with paths from the project root |
 | `--json` | Prints JSON. Blood's own output moves to stderr |
 | `--blood BIN` | Uses this `blood`. The default is the one on your `PATH`, then `~/.blood/bin/blood` |
 
@@ -84,6 +84,8 @@ blood-cov report                # tests and use together
 ```
 
 On one game, the unit tests ran 37.6% of regions. One scripted play session on top of them brought it to 67.5%.
+
+**Don't ship what `blood-cov build` makes.** It holds the full path of `.blood-cov/hits`, which often includes your user name, and writes to that file whenever it runs. Build what you ship with plain `blood build`.
 
 Libraries count too, including ones a running program loads (`blood-cov build game --emit cdylib -o game.dylib`). Counts survive a crash or a kill, because each one is written to a shared file as it happens.
 
@@ -149,6 +151,7 @@ A call that always panics isn't seen as an early exit, so the code after it coun
 
 ## Things to know
 
+- **The copy holds your dot files.** Files such as `.env` are copied to `.blood-cov/work` so that tests find them. Delete `.blood-cov/` before you share a folder. Git already ignores it.
 - **Tests and programs run in a copy of your project.** With `blood-cov test` and `run`, files saved by a relative path land in that copy and get cleaned up later. Update snapshots with plain `blood test --update`. To keep what a program saves, use `blood-cov build` and start it yourself.
 - **Editing Blood source starts the count over**, since the old counts no longer match the lines. Rebuild your programs too. One built before the edit would count against the wrong lines.
 - **The build cache gets big.** It lives in `~/.cache/blood-cov/` (or `$XDG_CACHE_HOME/blood-cov/`), with one folder for each project, and reached 2.4 GB on a 13-package project after a dozen runs. If that folder is inside the same git checkout as your project, for example because your home folder is a repository, objects are not cached. You can delete it and `.blood-cov/` at any time. `.blood-cov/` ignores itself in git.
