@@ -57,11 +57,17 @@ priv fn ir_string(path: str) -> str {
 /// The counter every marked module carries. `linkonce_odr` lets the linker keep one copy per
 /// program or library, and libraries loaded later map the same file.
 ///
+/// It maps the file only if it is all there and isn't a link, so a program run elsewhere can't be
+/// pointed at another file to write into, and it closes it so child programs don't get it.
+///
 /// It writes only the first time a region runs, so threads sharing a hot region don't fight over
 /// its cache line. If the file can't be opened the program still runs, counting into memory.
 priv fn counter(ll: str, hits: str) -> str {
     let path = ir_string(hits)
     let open = if declares(ll, "open") { "" } else { "declare i32 @open(ptr, i32, ...)\n" }
+    let lseek = if declares(ll, "lseek") { "" } else { "declare i64 @lseek(i32, i64, i32)\n" }
+    let close = if declares(ll, "close") { "" } else { "declare i32 @close(i32)\n" }
+    let flags = std.os.O_RDWR | std.os.o_nofollow() | std.os.O_CLOEXEC
     let mmap = if declares(ll, "mmap") { "" } else { "declare ptr @mmap(ptr, i64, i32, i32, i32, i64)\n" }
     // MARK as LLVM prints it; adding its negation turns a mark back into an id.
     let bias = std.u64.MAX - MARK + 1
@@ -70,18 +76,26 @@ priv fn counter(ll: str, hits: str) -> str {
     @__blood_cov_map = linkonce_odr hidden global ptr null, align 8
     @__blood_cov_unsaved = linkonce_odr hidden global [$SLOTS x i8] zeroinitializer
     @__blood_cov_path = linkonce_odr hidden constant [${hits.len() + 1} x i8] c"$path"
-    $open$mmap
+    $open$mmap$lseek$close
     define linkonce_odr hidden ptr @__blood_cov_open() noinline {
-      %fd = call i32 (ptr, i32, ...) @open(ptr @__blood_cov_path, i32 2)
+      %fd = call i32 (ptr, i32, ...) @open(ptr @__blood_cov_path, i32 $flags)
       %opened = icmp sge i32 %fd, 0
       br i1 %opened, label %share, label %done
     share:
+      %size = call i64 @lseek(i32 %fd, i64 0, i32 2)
+      %full = icmp eq i64 %size, $SLOTS
+      br i1 %full, label %map_it, label %shut
+    map_it:
       %shared = call ptr @mmap(ptr null, i64 $SLOTS, i32 3, i32 1, i32 %fd, i64 0)
       %failed = icmp eq ptr %shared, inttoptr (i64 -1 to ptr)
       %usable = select i1 %failed, ptr @__blood_cov_unsaved, ptr %shared
+      br label %shut
+    shut:
+      %mapped = phi ptr [ @__blood_cov_unsaved, %share ], [ %usable, %map_it ]
+      %closed = call i32 @close(i32 %fd)
       br label %done
     done:
-      %map = phi ptr [ @__blood_cov_unsaved, %0 ], [ %usable, %share ]
+      %map = phi ptr [ @__blood_cov_unsaved, %0 ], [ %mapped, %shut ]
       store atomic ptr %map, ptr @__blood_cov_map release, align 8
       ret ptr %map
     }

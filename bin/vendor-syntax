@@ -11,6 +11,7 @@ src="${1:?usage: bin/vendor-syntax PATH-TO-BLOOD-SOURCE}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/syntax/vendored"
 
+src="$(cd "$src" && pwd)"
 [ -f "$src/compiler/syntax/parse.blood" ] || { echo "no Blood parser under $src" >&2; exit 1; }
 
 rm -rf "$out"

@@ -27,3 +27,10 @@ pub enum DeferKind { Always, OnFail }
 
 @derive(Eq, Copy)
 pub enum DeclOwnership { Affine, Copy, Linear }
+
+pub fn builtin_self_member(member: str) -> bool { member == "copy" || member == "clone" || member == "to_owned" }
+
+/// Cut down: the parser only asks whether there is one.
+pub fn primitive_type(name: str) -> Option<()> {
+    if type_scalar(name) is .Some || name == "str" || name == "bool" { .Some(()) } else { .None }
+}

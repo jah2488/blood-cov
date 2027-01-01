@@ -192,3 +192,10 @@ test "only files named like tests are tests" {
     assert is_test_file("tests.blood") && is_test_file("a/tests.blood") && is_test_file("a_tests.blood") && is_test_file("a/b_spec.blood")
     assert !is_test_file("contests.blood") && !is_test_file("a.blood")
 }
+
+// These two refusals reach the compiler helpers that `syntax/support.blood` stands in for.
+test "source that Blood refuses is rejected, not measured" {
+    for src in ["class Color(Enum):\n", "class u8(Enum):\n", "trait T { fn T.op(self) }"] {
+        assert (try kinds(src)) is .Err(_)
+    }
+}

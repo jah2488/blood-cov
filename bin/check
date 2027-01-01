@@ -2,24 +2,25 @@
 # Everything that must pass before a change lands: the unit tests, blood-cov on a real project, each
 # way it can refuse, and blood-cov on itself.
 #
-#   bin/check [BLOOD-VERSION...]     default: 0.0.21 0.0.22
+#   bin/check [BLOOD-VERSION...]     default: 0.0.28 0.0.29
 #
 # Run it with a new version when Blood releases one. If that Blood compiles marks differently, the
-# report comes out different and this fails. Install the version first: blood toolchain install 0.0.23
+# report comes out different and this fails. Install the version first: blood toolchain install 0.0.30
 set -eu
 
-[ $# -gt 0 ] || set -- 0.0.21 0.0.22
+[ $# -gt 0 ] || set -- 0.0.28 0.0.29
 root="$(cd "$(dirname "$0")/.." && pwd)"
 blood="${BLOOD:-$HOME/.blood/bin/blood}"
 tmp="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 
-cov() { "$tmp/blood-cov" --blood "$blood" "$@"; }
+# The fixtures' compiled objects go with the rest of the temporary files.
+cov() { XDG_CACHE_HOME="$tmp/cache" "$tmp/blood-cov" --blood "$blood" "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # A copy of the fixture for one check to work in, so they can all run at once. It has to be outside
-# this workspace, or blood-cov would measure itself.
-fresh() { cp -R "$root/fixture" "$tmp/$1"; cd "$tmp/$1"; }
+# this workspace, or blood-cov would measure itself. It is a git checkout, as most projects are.
+fresh() { cp -R "$root/fixture" "$tmp/$1"; cd "$tmp/$1"; git init -q; }
 
 # says CODE WORDS COMMAND...: the command exits with CODE and has WORDS in what it prints.
 says() {
@@ -29,11 +30,25 @@ says() {
     case "$said" in *"$words"*) ;; *) echo "$said" >&2; fail "didn't say \"$words\": $*" ;; esac
 }
 
-unit_tests() { cd "$root"; "$blood" test; }
+# The unit tests, and a plain blood-cov built and used on each Blood version. One version after the
+# other, because they share this checkout. BLOOD_TOOLCHAIN overrides the version in workspace.blood.
+built_on_each() {
+    for v in $versions; do
+        export BLOOD_TOOLCHAIN="$v"
+        cd "$root"
+        "$blood" test
+        "$blood" build --dev -o "$tmp/blood-cov-$v" >/dev/null
+        fresh_on "$v" plain
+        XDG_CACHE_HOME="$tmp/cache" "$tmp/blood-cov-$v" --blood "$blood" test | sed 1d > said.txt
+        expect after-test.txt said.txt "$v: blood-cov built on it"
+        echo "ok: $v, unit tests and build"
+    done
+}
 
 # The fixture, on Blood version $1, in a folder with that in its name.
 fresh_on() {
     fresh "$2-$1"
+    export BLOOD_TOOLCHAIN="$1"  # Blood refuses a pin older than it allows, unless this names it.
     sed -i '' "s/toolchain: \"[^\"]*\"/toolchain: \"$1\"/" package.blood
 }
 expect() { diff "$root/fixture/$1" "$2" || fail "$3"; }
@@ -54,6 +69,37 @@ tested_then_built() {
     if cov --fail-under 90 report >/dev/null 2>&1; then fail "$1: 90% should not pass"; fi
     cov --fail-under 50 report >/dev/null || fail "$1: 50% should pass"
     echo "ok: $1, tested and built"
+}
+
+# A built program writes only into a whole hits file of its own: not through a link, and not into
+# one that is too short. It runs on either way.
+untrusted_hits() {
+    fresh untrusted-hits
+    cov build -o app >/dev/null
+    mv .blood-cov/hits whole
+    head -c 4194304 /dev/zero > other
+    cp other untouched
+    ln -s "$PWD/other" .blood-cov/hits
+    code=0; ./app || code=$?
+    [ $code = 3 ] || fail "with a linked hits file, the program exited $code, not 3"
+    cmp -s other untouched || fail "the program wrote through a link"
+    rm .blood-cov/hits; : > .blood-cov/hits
+    code=0; ./app || code=$?
+    [ $code = 3 ] || fail "with a short hits file, the program exited $code, not 3"
+}
+
+# A repository can ship its own .blood-cov, with links in it.
+hostile_repo() {
+    fresh hostile-repo
+    mkdir elsewhere; echo keep > elsewhere/file
+    ln -s "$PWD/elsewhere" .blood-cov
+    says 2 "is not a folder" cov test
+    rm .blood-cov; mkdir .blood-cov
+    ln -s "$PWD/elsewhere" .blood-cov/work
+    ln -s "$PWD/elsewhere/file" .blood-cov/hits
+    says 2 "nothing recorded yet" cov report
+    cov test >/dev/null
+    [ "$(cat elsewhere/file)" = keep ] && [ "$(ls -A elsewhere)" = file ] || fail "wrote outside the project"
 }
 
 # The program's exit code has to come through.
@@ -84,7 +130,7 @@ outputs() {
     mkfifo pipe
     cov --json --lcov out.lcov test > out.json 2>/dev/null
     [ "$(jq -r .regions out.json)" = 44 ] || fail "--json printed something else beside the JSON"
-    grep -q "^SF:$tmp/outputs/src/toy.blood" out.lcov || fail "--lcov wrote no file paths"
+    grep -qx "SF:src/toy.blood" out.lcov || fail "--lcov wrote no file paths"
     [ ! -e .blood-cov/work/pipe ] || fail "a pipe was copied"
     echo "// changed" >> src/toy.blood
     says 2 "the source changed since the last run" cov report
@@ -101,6 +147,8 @@ refused_source() {
 # Bloods that answer in ways the real one seldom does.
 odd_bloods() {
     fresh odd-bloods
+    # `picky` runs the real Blood, which would otherwise cache under the real home.
+    export XDG_CACHE_HOME="$tmp/cache"
     printf '#!/bin/sh\necho hello\n' > junk
     printf '#!/bin/sh\necho "{\\"ok\\": true}"\n' > idle
     printf '#!/bin/sh\nkill -9 $$\n' > killed
@@ -114,6 +162,29 @@ EOF
     says 0 "nearest doesn't compile with marks in it" "$tmp/blood-cov" --blood "$PWD/picky" test
     says 0 "nothing was counted" "$tmp/blood-cov" --blood "$PWD/idle" test
     says 137 "regions ran" "$tmp/blood-cov" --blood "$PWD/killed" test
+}
+
+# Where the marked objects go, as told to a Blood that only says what it was told.
+object_caches() {
+    fresh object-caches
+    printf '#!/bin/sh\necho "{\\"ok\\": true}"; echo "cache=$BLOOD_OBJ_CACHE" >&2\n' > tells
+    chmod +x tells
+    told() { want=$1; shift; says 0 "cache=$want" env -u XDG_CACHE_HOME "$@" "$tmp/blood-cov" --blood "$PWD/tells" test; }
+
+    told "$tmp/home/.cache/blood-cov/" HOME="$tmp/home"
+    told "$tmp/cache/blood-cov/" HOME="$PWD" XDG_CACHE_HOME="$tmp/cache"
+    told "$tmp/home/.cache/blood-cov/" HOME="$tmp/home" XDG_CACHE_HOME=relative
+    told off HOME=
+    told off -u HOME
+    # The home folder is in the project's checkout, directly or through a link.
+    told off HOME="$PWD/home"
+    ln -s "$PWD" "$tmp/link-in"
+    told off HOME="$tmp/link-in"
+    # A missing folder at the very top still ends the search.
+    told /no-such-cache/blood-cov/ XDG_CACHE_HOME=/no-such-cache
+    # With no checkout, the same folder is fine.
+    rm -rf .git
+    told "$PWD/home/.cache/blood-cov/" HOME="$PWD/home"
 }
 
 # Without --blood it looks on PATH, then where Blood's installer puts it.
@@ -147,9 +218,9 @@ cd "$root"
 
 # Start every check at once, then show what each said, in this order.
 versions=$*
-set -- unit_tests
+set -- built_on_each
 for v in $versions; do set -- "$@" "tested_then_built $v" "tested_then_run $v"; done
-set -- "$@" asked_wrongly outputs refused_source odd_bloods finding_blood
+set -- "$@" untrusted_hits hostile_repo asked_wrongly outputs refused_source odd_bloods object_caches finding_blood
 for job; do
     ( set -eu; $job ) > "$tmp/$job.said" 2>&1 &
     echo "$! $job" >> "$tmp/jobs"

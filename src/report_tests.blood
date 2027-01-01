@@ -52,8 +52,8 @@ test "an untaken if leaves its own line covered" {
 }
 
 test "lcov marks branches in code that never ran as unreached" {
-    let text = lcov(plan_of("fn f() {\n    if a { g() }\n}\n", 0)?, hits_of([], 0), "/p")
-    assert text == "TN:\nSF:/p/src/a.blood\nFN:1,f\nFNDA:0,f\nBRDA:2,1,0,-\nBRDA:2,2,0,-\nFNF:1\nFNH:0\nBRF:2\nBRH:0\nDA:1,0\nDA:2,0\nLF:2\nLH:0\nend_of_record\n"
+    let text = lcov(plan_of("fn f() {\n    if a { g() }\n}\n", 0)?, hits_of([], 0))
+    assert text == "TN:\nSF:src/a.blood\nFN:1,f\nFNDA:0,f\nBRDA:2,1,0,-\nBRDA:2,2,0,-\nFNF:1\nFNH:0\nBRF:2\nBRH:0\nDA:1,0\nDA:2,0\nLF:2\nLH:0\nend_of_record\n"
 }
 
 test "a refused definition is traced to the function around it" {
@@ -76,7 +76,7 @@ test "a hits file that is too short means the rest never ran" {
 test "lcov counts what ran, and leaves out files with no functions" {
     let plan = plan_of("fn f() { if a { g() } }", 0)?
     plan.sources.push(Source { path: "src/empty.blood", text: "", regions: [], base: 256 })
-    let text = lcov(plan, hits_of([0, 1], 0), "/p")
+    let text = lcov(plan, hits_of([0, 1], 0))
     assert text.contains("FNDA:1,f\nBRDA:1,1,0,1\nBRDA:1,2,0,0\nFNF:1\nFNH:1\nBRF:2\nBRH:1\nDA:1,1\n") && !text.contains("empty")
 }
 

@@ -245,8 +245,9 @@ priv fn branch_from(tree: blood_syntax.Surface, src: str, mut w: Walk, kind: Kin
     w.found.regions[r].head = head
     let expr = tree.exprs[id.index()].kind
     if expr is .Block { .. } && src.byte(lo) == '{' {
-        // The parser gives even `{}` something inside: a `()` just before its closing brace.
-        insert(mut w, span(tree, children(expr)[0]).0, .Statement { id: r })
+        // The parser gives even `{}` something inside: a `()` spanning both braces.
+        let first = span(tree, children(expr)[0]).0
+        insert(mut w, if first == lo { hi - 1 } else { first }, .Statement { id: r })
         visit(tree, src, mut w, id, r)
     } else {
         insert(mut w, lo, .OpenBlock { id: r })

@@ -1,6 +1,6 @@
 namespace blood_cov
 
-/// The line Blood 0.0.21 and 0.0.22 compile `std.u64.black_box` of a constant to.
+/// The line Blood 0.0.28 and 0.0.29 compile `std.u64.black_box` of a constant to.
 priv fn black_box(signed: str) -> str { "  %r_1 = call i64 asm sideeffect \"\", \"=r,0,~{memory}\"(i64 $signed)\n" }
 
 /// `MARK + id` as LLVM prints it.
@@ -37,9 +37,10 @@ test "a folder with quotes or accents in its name survives as an LLVM string" {
     assert ir_string("a\"b\\c\u{e9}") == "a\\22b\\5Cc\\C3\\A9\\00"
 }
 
-test "a module that already declares both gets neither again" {
-    let .Some(has) = count_marks("declare i32 @open(ptr, i32, ...)\ndeclare ptr @mmap(ptr, i64, i32, i32, i32, i64)\n${black_box(as_signed(0))}", "/h") else { assert false; return }
-    assert has.split("declare ").len() == 3
+test "a module that already declares what the counter calls gets none of it again" {
+    let theirs = "declare i32 @open(ptr, i32, ...)\ndeclare ptr @mmap(ptr, i64, i32, i32, i32, i64)\ndeclare i64 @lseek(i32, i64, i32)\ndeclare i32 @close(i32)\n"
+    let .Some(has) = count_marks("$theirs${black_box(as_signed(0))}", "/h") else { assert false; return }
+    assert has.split("declare ").len() == 5
 }
 
 test "a number too long to be a mark is left alone" {

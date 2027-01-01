@@ -5,7 +5,6 @@
 ///     hits           one byte per region; there only while it matches `work/`
 ///     skipped        functions Blood refused with marks in them
 ///     blood-cov-cc   this program, under the name Blood runs as its C compiler
-///     objects-*/     what Blood compiled
 namespace blood_cov
 
 pub struct Problem { pub message: str }
@@ -164,12 +163,38 @@ pub fn relink(target: str, at: str) needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.symlink(target, at)?
 }
 
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Remove `path` and everything in it. A link is removed, never followed.
+priv fn remove_tree(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind_of(path) is .Some(.Dir) {
+        for e in std.sys.Fs.list(path)? { remove_tree(std.path.join(path, e.name))? }
+    }
+    std.sys.Fs.remove(path)?
+}
+
+/// Refuse or clear what a `.blood-cov/` that came with a repository could use to make blood-cov
+/// write somewhere else. Call this before touching anything in it.
+pub fn Project.guard(p: Project) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let .Some(kind) = kind_of(p.cov) else { return }
+    if !(kind is .Dir) { fail Problem { message: "${p.cov} is not a folder; remove it and try again" } }
+    for path in [p.work(), p.hits(), skipped_path(p), std.path.join(p.cov, "check.json")] {
+        let .Some(found) = kind_of(path) else { continue }
+        let fine = if path == p.work() { found is .Dir } else { found is .File }
+        if !fine { remove_tree(path)? }
+    }
+}
+
 /// Write a file blood-cov can make again. `std.sys.write_text` waits for the disk each time, about
 /// 9 ms a file; this doesn't. Renaming replaces whatever was at `path`, where writing straight to it
 /// would follow a link out of the copy.
 pub fn write_scratch(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fresh = "$path.new"
-    let fd = std.sys.Fs.open(fresh, .Truncate)?
+    let fresh = "$path.blood-cov-new"
+    if kind_of(fresh) is .Some(_) { remove_tree(fresh)? }
+    // Creating it anew never writes through a link left in its place.
+    let fd = std.sys.Fs.open(fresh, .CreateNew)?
     let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
     std.sys.Fs.close(move fd)?
     wrote?
@@ -183,18 +208,36 @@ priv fn link_target(root: str, path: str, target: str) -> str {
     if full.starts_with("$root/") { target.clone() } else { full }
 }
 
+/// Remove what is at `to` in the copy if it isn't the `want`ed kind, so that nothing is written
+/// through a link that used to be there.
+priv fn Project.make_way(p: Project, to: str, want: std.sys.FileKind) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(found) = kind_of(to) else { return }
+    if found == want { return }
+    p.drop_hits()?
+    remove_tree(to)?
+}
+
 /// Bring the copy up to date, writing only what differs. A change to a Blood file makes the hits
 /// wrong, so they go first: stopping halfway must not leave old hits beside new source.
 pub fn Project.sync(p: Project, plan: Plan) needs { std.sys.Fs } fails { std.sys.IoError } {
     let work = p.work()
+    p.make_way(work, .Dir)?
     std.sys.Fs.make_dir_all(work)?
-    for d in plan.tree.dirs { std.sys.Fs.make_dir_all(std.path.join(work, d))? }
+    // Parents first, so that nothing below is reached through an old link.
+    let dirs = plan.tree.dirs.clone()
+    dirs.sort()
+    for d in dirs {
+        let to = std.path.join(work, d)
+        p.make_way(to, .Dir)?
+        std.sys.Fs.make_dir_all(to)?
+    }
     let keep: Set<str> = Set.new()
     for f in plan.tree.files {
         keep.insert(f.clone())
         let original = std.path.join(p.root, f)
         let to = std.path.join(work, f)
         let copy = plan.marked.get_view(f)
+        p.make_way(to, .File)?
         if (if copy is .Some(text) { says(to, text) } else { same_file(original, to) }) { continue }
         if f.ends_with(".blood") { p.drop_hits()? }
         if copy is .Some(text) { write_scratch(to, text)? } else { let _ = std.sys.Fs.copy_file(original, to)? }
@@ -205,6 +248,7 @@ pub fn Project.sync(p: Project, plan: Plan) needs { std.sys.Fs } fails { std.sys
         let target = link_target(p.root, l, std.sys.Fs.read_link(std.path.join(p.root, l))?)
         let same = try { std.sys.Fs.read_link(to)? == target } catch { std.sys.IoError { .. } => false }
         if !same {
+            if kind_of(to) is .Some(.Dir) { p.make_way(to, .Symlink)? }
             relink(target, to)?
         }
     }
