@@ -2,13 +2,13 @@
 # Everything that must pass before a change lands: the unit tests, blood-cov on a real project, each
 # way it can refuse, and blood-cov on itself.
 #
-#   bin/check [BLOOD-VERSION...]     default: 0.0.28 0.0.29
+#   bin/check [BLOOD-VERSION...]     default: 0.0.28 0.0.29 0.0.30
 #
 # Run it with a new version when Blood releases one. If that Blood compiles marks differently, the
-# report comes out different and this fails. Install the version first: blood toolchain install 0.0.30
+# report comes out different and this fails. Install the version first: blood toolchain install 0.0.31
 set -eu
 
-[ $# -gt 0 ] || set -- 0.0.28 0.0.29
+[ $# -gt 0 ] || set -- 0.0.28 0.0.29 0.0.30
 root="$(cd "$(dirname "$0")/.." && pwd)"
 blood="${BLOOD:-$HOME/.blood/bin/blood}"
 tmp="$(cd "$(mktemp -d)" && pwd -P)"

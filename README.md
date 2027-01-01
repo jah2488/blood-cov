@@ -34,7 +34,11 @@ No test makes `small` fail, passes `true` as the first argument of `both`, or gi
 
 ## Install
 
-You need clang and Blood 0.0.29 (`blood toolchain install 0.0.29`). Blood 0.0.28 works too: put `BLOOD_TOOLCHAIN=0.0.28` before the build command below. You need it because `workspace.blood` can name only one version, and it names 0.0.29.
+You need clang and Blood 0.0.30 (`blood toolchain install 0.0.30`). Blood 0.0.30 needs Apple Clang 17 or newer on Apple silicon Macs.
+
+Blood 0.0.28 and 0.0.29 work too: put `BLOOD_TOOLCHAIN=0.0.29` (or `0.0.28`) before the build command below. You need it because `workspace.blood` can name only one version, and it names 0.0.30.
+
+Blood 0.0.30 refuses a project that names an older version. To measure such a project, put `BLOOD_TOOLCHAIN` with that version before the `blood-cov` command.
 
 ```sh
 git clone https://github.com/jah2488/blood-cov.git
@@ -192,8 +196,8 @@ The parser in `syntax/` is Blood's own, copied from its source. A package can't 
 | `src/main.blood` | The commands, and standing in for clang |
 
 ```sh
-bin/check           # everything, on Blood 0.0.28 and 0.0.29
-bin/check 0.0.30    # the same on another version you have installed
+bin/check           # everything, on Blood 0.0.28, 0.0.29 and 0.0.30
+bin/check 0.0.31    # the same on another version you have installed
 ```
 
 It needs `jq` and `perl`, and takes 5 to 10 seconds once Blood's caches are warm. It runs these side by side:
