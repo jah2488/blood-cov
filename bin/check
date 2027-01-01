@@ -2,13 +2,13 @@
 # Everything that must pass before a change lands: the unit tests, blood-cov on a real project, each
 # way it can refuse, and blood-cov on itself.
 #
-#   bin/check [BLOOD-VERSION...]     default: 0.0.28
+#   bin/check [BLOOD-VERSION...]     default: 0.0.28 0.0.29
 #
 # Run it with a new version when Blood releases one. If that Blood compiles marks differently, the
-# report comes out different and this fails. Install the version first: blood toolchain install 0.0.29
+# report comes out different and this fails. Install the version first: blood toolchain install 0.0.30
 set -eu
 
-[ $# -gt 0 ] || set -- 0.0.28
+[ $# -gt 0 ] || set -- 0.0.28 0.0.29
 root="$(cd "$(dirname "$0")/.." && pwd)"
 blood="${BLOOD:-$HOME/.blood/bin/blood}"
 tmp="$(cd "$(mktemp -d)" && pwd -P)"
@@ -30,11 +30,25 @@ says() {
     case "$said" in *"$words"*) ;; *) echo "$said" >&2; fail "didn't say \"$words\": $*" ;; esac
 }
 
-unit_tests() { cd "$root"; "$blood" test; }
+# The unit tests, and a plain blood-cov built and used on each Blood version. One version after the
+# other, because they share this checkout. BLOOD_TOOLCHAIN overrides the version in workspace.blood.
+built_on_each() {
+    for v in $versions; do
+        export BLOOD_TOOLCHAIN="$v"
+        cd "$root"
+        "$blood" test
+        "$blood" build --dev -o "$tmp/blood-cov-$v" >/dev/null
+        fresh_on "$v" plain
+        XDG_CACHE_HOME="$tmp/cache" "$tmp/blood-cov-$v" --blood "$blood" test | sed 1d > said.txt
+        expect after-test.txt said.txt "$v: blood-cov built on it"
+        echo "ok: $v, unit tests and build"
+    done
+}
 
 # The fixture, on Blood version $1, in a folder with that in its name.
 fresh_on() {
     fresh "$2-$1"
+    export BLOOD_TOOLCHAIN="$1"  # Blood refuses a pin older than it allows, unless this names it.
     sed -i '' "s/toolchain: \"[^\"]*\"/toolchain: \"$1\"/" package.blood
 }
 expect() { diff "$root/fixture/$1" "$2" || fail "$3"; }
@@ -204,7 +218,7 @@ cd "$root"
 
 # Start every check at once, then show what each said, in this order.
 versions=$*
-set -- unit_tests
+set -- built_on_each
 for v in $versions; do set -- "$@" "tested_then_built $v" "tested_then_run $v"; done
 set -- "$@" untrusted_hits hostile_repo asked_wrongly outputs refused_source odd_bloods object_caches finding_blood
 for job; do

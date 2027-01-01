@@ -34,7 +34,7 @@ No test makes `small` fail, passes `true` as the first argument of `both`, or gi
 
 ## Install
 
-You need Blood 0.0.28 and clang (`blood toolchain install 0.0.28`).
+You need clang and Blood 0.0.29 (`blood toolchain install 0.0.29`). Blood 0.0.28 works too: put `BLOOD_TOOLCHAIN=0.0.28` before the build command below. You need it because `workspace.blood` can name only one version, and it names 0.0.29.
 
 ```sh
 git clone https://github.com/jah2488/blood-cov.git
@@ -192,13 +192,13 @@ The parser in `syntax/` is Blood's own, copied from its source. A package can't 
 | `src/main.blood` | The commands, and standing in for clang |
 
 ```sh
-bin/check           # everything, with the fixture on Blood 0.0.28
-bin/check 0.0.29    # the same on another version you have installed
+bin/check           # everything, on Blood 0.0.28 and 0.0.29
+bin/check 0.0.30    # the same on another version you have installed
 ```
 
 It needs `jq` and `perl`, and takes 5 to 10 seconds once Blood's caches are warm. It runs these side by side:
 
-- **The unit tests.**
+- **The unit tests**, on each version, and a blood-cov built with that version.
 - **The project in `fixture/`**, comparing the report exactly, so it fails if a Blood release compiles marks differently. The fix for that is `BLACK_BOX` in `src/marks.blood`.
 - **Each way blood-cov can refuse**, such as a missing Blood or a source file that isn't UTF-8.
 
